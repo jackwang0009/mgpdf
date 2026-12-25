@@ -13,6 +13,7 @@
 //   - 界面的 npm 依赖：pnpm -r licenses list --json --prod；
 //   - PDFium：third_party/pdfium-prebuilt 的 LICENSE 和 licenses/；
 //   - 模型和字典：models/manifest.json 里 default 集的条目；
+//   - 内置字体：assets/fonts/manifest.json 的来源和它们的许可全文（不要求字体文件已经做出来）；
 //   - 其余（ONNX Runtime、Zint、ZXing-C++ 等）：scripts/notices-manual.json。
 //
 // 许可必须在 deny.toml 的白名单里；找不到许可全文、读不懂许可表达式的，都列出来，脚本以退出码 1 结束，什么也不写。
@@ -485,7 +486,7 @@ function selectTexts(who, expression, candidates) {
   return { texts, use: [...use], fallback };
 }
 
-/** 所有组件：{ kind: rust|npm|native|model, name, version, texts, usage?, url?, note?, expression } */
+/** 所有组件：{ kind: rust|npm|native|model|font, name, version, texts, usage?, url?, note?, expression } */
 const components = [];
 /** 要整篇附在文件最后的东西。 */
 const attachments = [];
@@ -852,6 +853,43 @@ function collectModels() {
   return defaults.length;
 }
 
+/** 内置字体按来源列：版权行、装进去的是哪几个文件、改没改过。OFL 全文取 assets/fonts/licenses/ 里的。 */
+function collectFonts() {
+  const dir = join(repo, 'assets', 'fonts');
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  for (const source of manifest.sources) {
+    const who = `字体 ${source.name}`;
+    const fonts = manifest.fonts.filter((f) => f.source === source.id);
+    if (fonts.length === 0) {
+      problem(who, 'assets/fonts/manifest.json 里没有用它做的字体');
+      continue;
+    }
+    const license = join(dir, source.licenseFile);
+    if (!existsSync(license)) {
+      problem(who, `缺许可全文：assets/fonts/${source.licenseFile}`);
+      continue;
+    }
+    const families = [...new Set(fonts.map((f) => f.familyZh))].join('、');
+    const files = fonts.map((f) => `fonts/${f.file}`).join('、');
+    const changed = fonts.some((f) => f.modified)
+      ? '改过：裁到常用字集，去掉字形提示和竖排表等用不着的内容，按保留字体名的规定改了名；字形轮廓没改'
+      : '原样分发，一个字节没改';
+    addComponent(
+      {
+        kind: 'font',
+        name: source.name,
+        version: source.version,
+        expression: source.license,
+        url: source.homepage,
+        usage: `内置字体“${families}”（${files}）`,
+        note: `${changed}。版权行：${source.copyright.replace(/\n/g, ' ')}`,
+      },
+      selectTexts(who, source.license, [makeCandidate(license)]),
+    );
+  }
+  return manifest.sources.length;
+}
+
 // ---------------------------------------------------------------------------------------------
 // 输出
 
@@ -876,6 +914,7 @@ const FAMILY_ORDER = Object.keys(LICENSE_NAMES);
 const KIND_TITLES = {
   native: '原生库',
   model: '模型和字典',
+  font: '内置字体',
   rust: 'Rust 依赖',
   npm: '界面（npm）依赖',
 };
@@ -958,7 +997,7 @@ function renderBlock(block, number) {
   const rule = '-'.repeat(78);
   const lines = [rule, `[${number}] ${blockTitle(block)}`, rule, '', block.text, ''];
   lines.push('使用以上文本的组件 / Components using the text above：');
-  for (const kind of ['native', 'model', 'rust', 'npm']) {
+  for (const kind of ['native', 'model', 'font', 'rust', 'npm']) {
     const members = block.members.filter((m) => m.kind === kind);
     if (members.length === 0) continue;
     lines.push('', `  ${KIND_TITLES[kind]}（${members.length}）`);
@@ -995,17 +1034,17 @@ function renderDocument(blocks, counts) {
   );
   out.push(
     ...wrapProse(
-      'MagPDF 随安装包分发了下面这些第三方软件、模型和数据。它们各自按自己的许可证提供，许可证全文和版权声明都在本文件里。同样的许可证全文只印一次，后面列出使用它的组件。一个组件如果允许使用者在几种许可证里任选一种（例如“MIT OR Apache-2.0”），会列在它每一种许可证的下面。',
+      'MagPDF 随安装包分发了下面这些第三方软件、模型、字体和数据。它们各自按自己的许可证提供，许可证全文和版权声明都在本文件里。同样的许可证全文只印一次，后面列出使用它的组件。一个组件如果允许使用者在几种许可证里任选一种（例如“MIT OR Apache-2.0”），会列在它每一种许可证的下面。',
       78,
     ),
     '',
     ...wrapProse(
-      'This product includes third-party software, models and data. Each component is provided under its own license; the license texts and copyright notices are reproduced in this file. Every distinct license text is printed once, followed by the list of the components that use it. A component offered under a choice of licenses (for example "MIT OR Apache-2.0") is listed under each of them.',
+      'This product includes third-party software, models, fonts and data. Each component is provided under its own license; the license texts and copyright notices are reproduced in this file. Every distinct license text is printed once, followed by the list of the components that use it. A component offered under a choice of licenses (for example "MIT OR Apache-2.0") is listed under each of them.',
       78,
     ),
     '',
     ...wrapProse(
-      `本文件列出：Rust 依赖 ${counts.rust} 个、界面（npm）依赖 ${counts.npm} 个、原生库 ${counts.native} 个、模型和字典 ${counts.model} 个，共 ${blocks.length} 份许可全文。`,
+      `本文件列出：Rust 依赖 ${counts.rust} 个、界面（npm）依赖 ${counts.npm} 个、原生库 ${counts.native} 个、模型和字典 ${counts.model} 个、内置字体 ${counts.font} 款，共 ${blocks.length} 份许可全文。`,
       78,
     ),
     '',
@@ -1076,6 +1115,7 @@ const npmCount = collectNpm();
 collectPdfium();
 collectManual();
 const modelCount = collectModels();
+const fontCount = collectFonts();
 
 if (problems.length > 0) {
   console.error(
@@ -1091,6 +1131,7 @@ const counts = {
   npm: components.filter((c) => c.kind === 'npm').length,
   native: components.filter((c) => c.kind === 'native').length,
   model: components.filter((c) => c.kind === 'model').length,
+  font: components.filter((c) => c.kind === 'font').length,
 };
 const noticeText = renderDocument(blocks, counts);
 const bytes = Buffer.from(`${noticeText.replace(/\n/g, '\r\n')}\r\n`, 'utf8');
@@ -1102,7 +1143,7 @@ if (!options.check) {
 
 console.log(
   `许可声明：Rust 依赖 ${counts.rust} 个（cargo metadata 可达 ${rustStats.reachable} 个，cargo tree 实际链进程序的 ${rustStats.linked} 个，其中外部 ${rustStats.external} 个）、` +
-    `npm ${counts.npm}/${npmCount} 个、原生库 ${counts.native} 个、模型和字典 ${counts.model}/${modelCount} 个；许可全文 ${blocks.length} 份。`,
+    `npm ${counts.npm}/${npmCount} 个、原生库 ${counts.native} 个、模型和字典 ${counts.model}/${modelCount} 个、内置字体 ${counts.font}/${fontCount} 款；许可全文 ${blocks.length} 份。`,
 );
 console.log(
   options.check

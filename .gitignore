@@ -31,6 +31,11 @@ coverage/
 /models/ocr/
 /models/onnxruntime/
 
+# 内置字体：由 scripts/build-fonts.ps1 按 assets/fonts/manifest.json 下载原字体做出来，不入库（*.part 是做到一半的）
+/assets/fonts/*.otf
+/assets/fonts/*.ttf
+/assets/fonts/*.part
+
 # Python（测试文件库工具）
 __pycache__/
 *.pyc

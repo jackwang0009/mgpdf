@@ -1,0 +1,7 @@
+# -*- coding: utf-8 -*-
+# scripts/fonts 里的脚本用到的包，装在 target\fonts-build\venv 的单独虚拟环境里（scripts/build-fonts.ps1 装），
+# 不动系统的 Python，不进安装包。版本要固定：裁出来的字体要逐字节一样（assets/fonts/manifest.json 记着校验值）。
+# fontTools：MIT；裁字、改名、核对。版本和 tests/requirements-test.txt 一致。
+fonttools==4.68.0
+# Pillow：MIT-CMU（HPND）；画样张（samples.py）给人看，不参与做字体。版本和 tests/requirements-test.txt 一致。
+Pillow==12.3.0

@@ -7,7 +7,8 @@
 # 做的事（任何一步不对就停下来，说明原因）：
 #   1. 检查前提：third_party/pdfium-prebuilt 是我们的修补版（SOURCE.txt 里 flavor=mag）、
 #      models/ 里清单 default 集的模型和字典齐全且 SHA-256 对得上、ONNX Runtime 文件齐全、
-#      找得到 VC++ 运行库（随编译工具装的可再分发文件，放在程序旁边，用户不用另外装）；
+#      找得到 VC++ 运行库（随编译工具装的可再分发文件，放在程序旁边，用户不用另外装）、
+#      assets/fonts/ 里清单列的内置字体齐全且 SHA-256 对得上（scripts\build-fonts.ps1 做的）；
 #   2. 编界面（vite）、引擎（magpdf-engine.exe）、桌面程序（magpdf-desktop.exe，带 tauri/custom-protocol）；
 #   3. 生成第三方许可声明 THIRD-PARTY-NOTICES.txt（scripts/generate-notices.mjs）和用户手册 user-manual.html
 #      （scripts/generate-manual.mjs，由 docs/用户手册.md 生成，帮助 >「用户手册」打开它）；
@@ -172,6 +173,28 @@ if ((Get-Content -LiteralPath $versionFile -Raw).Trim() -ne [string]$runtime.ver
 }
 Write-Host "    ONNX Runtime $($runtime.version)：$($ortInstalled.Count) 个文件"
 
+# 内置字体：assets/fonts/manifest.json 列的字体都要做好，大小和 SHA-256 对得上（字体不入库，由 scripts\build-fonts.ps1 做）。
+# 装进程序旁边 fonts\ 的还有清单本身和许可全文。
+$fontsDir = Join-Path $repo 'assets\fonts'
+$fontsManifest = Get-Content -LiteralPath (Join-Path $fontsDir 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$fontFiles = New-Object System.Collections.Generic.List[string]   # 相对 assets\fonts 的路径
+$fontFiles.Add('manifest.json')
+foreach ($font in @($fontsManifest.fonts)) {
+    $path = Join-Path $fontsDir $font.file
+    if (-not (Test-Path -LiteralPath $path)) { throw "缺内置字体 $($font.file)，先运行 scripts\build-fonts.ps1" }
+    if ((Get-Item -LiteralPath $path).Length -ne [long]$font.size -or
+        (Get-Sha256 $path) -ne ([string]$font.sha256).ToLowerInvariant()) {
+        throw "内置字体 $($font.file) 和 assets\fonts\manifest.json 对不上，运行 scripts\build-fonts.ps1"
+    }
+    $fontFiles.Add([string]$font.file)
+}
+foreach ($fontSource in @($fontsManifest.sources)) {
+    $license = ([string]$fontSource.licenseFile) -replace '/', '\'
+    if (-not (Test-Path -LiteralPath (Join-Path $fontsDir $license))) { throw "缺字体许可全文 assets\fonts\$license" }
+    $fontFiles.Add($license)
+}
+Write-Host "    内置字体：$(@($fontsManifest.fonts).Count) 个文件，大小和 SHA-256 都和清单一致"
+
 # VC++ 运行库：引擎和 onnxruntime.dll 动态链接它，干净的 Windows 上没有，缺了引擎起不来。把用到的几个 DLL 放在程序旁边
 # （微软允许随软件分发这些文件；程序所在目录先于系统目录），不用管理员权限，也不用用户另外装。
 $vcRuntimeNames = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
@@ -259,6 +282,7 @@ foreach ($relative in $ortInstalled) {
     $local = 'models\' + ($relative -replace '/', '\')
     Add-Staged (Join-Path $repo $local) $local
 }
+foreach ($relative in $fontFiles) { Add-Staged (Join-Path $fontsDir $relative) ('fonts\' + $relative) }
 
 # 摆进去的 pdfium.dll 必须和 third_party/pdfium-prebuilt 里的是同一份（target\release 里的可能是换库之前留下的旧文件）
 $stagedDllSha = Get-Sha256 (Join-Path $staging 'pdfium.dll')
@@ -293,6 +317,7 @@ foreach ($name in $vcRuntimeNames) { $resources[(Join-Path $staging $name)] = $n
 $resources[(Join-Path $staging 'THIRD-PARTY-NOTICES.txt')] = 'THIRD-PARTY-NOTICES.txt'
 $resources[(Join-Path $staging 'user-manual.html')] = 'user-manual.html'
 $resources[(Join-Path $staging 'models')] = 'models'
+$resources[(Join-Path $staging 'fonts')] = 'fonts'
 $bundleSection = [ordered]@{ resources = $resources }
 if ($SignCommand) { $bundleSection['windows'] = [ordered]@{ signCommand = $SignCommand } }
 $bundleConfig = [ordered]@{ bundle = $bundleSection }
