@@ -11,7 +11,7 @@
 //! 角度的单位是度，照图上看（x 向右、y 向下），顺时针为正。
 
 use super::geometry::{Point, Quad};
-use super::image::RgbImage;
+use super::image::{RgbImage, luma};
 
 /// 一两个字的行不算：单个字正反两个方向读出来置信度都高，分不出来（V09 报告 8.5）。
 pub(crate) const MIN_CHARS: usize = 3;
@@ -316,11 +316,6 @@ struct Cell {
     bottom: usize,
 }
 
-/// 灰度值。
-fn luma([r, g, b]: [u8; 3]) -> u8 {
-    ((u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000) as u8
-}
-
 /// 墨迹在哪：按大津法分开纸和字，少的那一类是字（黑底白字也行）。没有反差的图没有墨迹。
 fn ink(column: &RgbImage) -> Vec<bool> {
     let gray: Vec<u8> = column
@@ -343,7 +338,7 @@ fn ink(column: &RgbImage) -> Vec<bool> {
 }
 
 /// 大津法的阈值：类间方差最大的灰度值。
-fn otsu(gray: &[u8]) -> u8 {
+pub(crate) fn otsu(gray: &[u8]) -> u8 {
     let mut histogram = [0u64; 256];
     for &v in gray {
         histogram[usize::from(v)] += 1;

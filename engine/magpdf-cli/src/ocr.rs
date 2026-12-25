@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use magpdf_scan::layout::Block;
 use magpdf_scan::ocr::det::LimitType;
 use magpdf_scan::ocr::eval::{EvalOptions, PageMetrics, Report, evaluate_page};
 use magpdf_scan::ocr::format::{PageResultFile, infer_lang_from_path, read_label_file};
@@ -343,7 +344,7 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
         en_load += result.timings.rec_en_load;
         let t = &result.timings;
         println!(
-            "{}{}：{}×{}，{} 行（低置信度 {}，丢弃 {}，方向复核 {} 改 {}{}），det 输入 {}×{}，耗时 {} {} / det {} / cls {} / rec {}{} / 识别合计 {}",
+            "{}{}：{}×{}，{} 行（低置信度 {}，丢弃 {}，方向复核 {} 改 {}{}），det 输入 {}×{}，耗时 {} {} / det {} / cls {} / rec {}{} / 找线和接行 {} / 版面 {} / 识别合计 {}",
             job.source().display(),
             match job {
                 Job::PdfPage { page, .. } => format!(" 第 {page} 页"),
@@ -379,7 +380,21 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
             } else {
                 String::new()
             },
+            t.segment,
+            t.layout,
             t.total
+        );
+        let tables = result
+            .layout
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Table(_)))
+            .count();
+        println!(
+            "版面：段落 {}，表格 {}，印章 {}",
+            result.layout.blocks.len() - tables,
+            tables,
+            result.layout.stamps.len()
         );
         if args.show_text {
             for l in &result.lines {

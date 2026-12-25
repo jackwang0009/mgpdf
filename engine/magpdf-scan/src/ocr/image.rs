@@ -25,6 +25,11 @@ impl PixelFormat {
     }
 }
 
+/// RGB 像素的灰度值。
+pub(crate) fn luma([r, g, b]: [u8; 3]) -> u8 {
+    ((u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000) as u8
+}
+
 /// 借用调用方像素缓冲区的位图视图，不复制。
 #[derive(Debug, Clone, Copy)]
 pub struct ImageView<'a> {

@@ -354,6 +354,7 @@ mod tests {
             rotated_180: false,
             vertical: false,
             char_confidences: Vec::new(),
+            chars: Vec::new(),
             recheck: None,
         }
     }

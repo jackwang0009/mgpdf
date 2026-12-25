@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::geometry::Point;
 use super::line_lang::{LineRecheck, RecheckSummary};
 use super::{LoadTimings, Millis, ModelIdentity, OcrError, OcrResult, StageTimings};
+use crate::layout::PageLayout;
 
 pub const RESULT_FMT: &str = "magpdf-ocr-result/1";
 
@@ -31,6 +32,9 @@ pub struct LineRecord {
     pub vertical: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub char_confidences: Vec<f32>,
+    /// 每个字沿着这一行从哪到哪（[`super::OcrLine::chars`]）。旧的结果文件没有。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chars: Vec<[f32; 2]>,
     /// 按行复核的记录（`--lang auto` 时，被挑去复核的行才有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck: Option<LineRecheck>,
@@ -52,6 +56,9 @@ pub struct PageResultFile {
     #[serde(default)]
     pub models: ModelIdentity,
     pub lines: Vec<LineRecord>,
+    /// 版面：段落、表格、印章（[`super::OcrResult::layout`]）。旧的结果文件没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<PageLayout>,
     #[serde(default)]
     pub dropped: usize,
     /// 方向复核了几行、其中几行没有采用方向分类的判断（`OcrResult` 的同名字段）。
@@ -105,9 +112,11 @@ impl PageResultFile {
                     rotated_180: l.rotated_180,
                     vertical: l.vertical,
                     char_confidences: l.char_confidences.clone(),
+                    chars: l.chars.clone(),
                     recheck: l.recheck.clone(),
                 })
                 .collect(),
+            layout: Some(result.layout.clone()),
             dropped: result.dropped,
             orientation_checked: result.orientation_checked,
             orientation_overruled: result.orientation_overruled,
@@ -322,6 +331,26 @@ mod tests {
         assert!(!back.contains("recheck"));
         assert!(!back.contains("rec_en"));
         assert!(f.lines[0].recheck.is_none() && f.recheck.is_empty());
+        // 改之前写的结果文件没有每个字的位置和版面
+        assert!(!back.contains("chars") && !back.contains("layout"));
+        assert!(f.lines[0].chars.is_empty() && f.layout.is_none());
+    }
+
+    #[test]
+    fn result_file_keeps_character_positions_and_layout() {
+        let json = serde_json::json!({
+            "fmt": RESULT_FMT,
+            "source": "x/zh_2.png",
+            "width": 10, "height": 20,
+            "lines": [{"points": [[0,0],[5,0],[5,2],[0,2]], "text": "甲乙", "confidence": 0.9,
+                       "chars": [[0.0, 0.5], [0.5, 1.0]]}],
+            "layout": {"blocks": [{"kind": "paragraph", "lines": [0], "text": "甲乙"}], "stamps": []}
+        });
+        let f: PageResultFile = serde_json::from_value(json).unwrap();
+        assert_eq!(f.lines[0].chars, [[0.0, 0.5], [0.5, 1.0]]);
+        assert!(f.layout.as_ref().is_some_and(|l| l.covers(1)));
+        let back = serde_json::to_string(&f).unwrap();
+        assert_eq!(f, serde_json::from_str::<PageResultFile>(&back).unwrap());
     }
 
     #[test]

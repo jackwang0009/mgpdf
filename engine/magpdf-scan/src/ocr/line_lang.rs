@@ -218,8 +218,8 @@ pub fn judge(multilingual: &str, english: &str) -> Verdict {
     }
 }
 
-/// 英文模型的读法去掉两头的空白（连带每个字的概率）。
-fn trim_reading(reading: &RecResult) -> (String, Vec<f32>) {
+/// 英文模型的读法去掉两头的空白（连带每个字的概率和位置）。
+fn trim_reading(reading: &RecResult) -> (String, Vec<f32>, Vec<f32>) {
     let chars: Vec<char> = reading.text.chars().collect();
     let start = chars
         .iter()
@@ -236,7 +236,13 @@ fn trim_reading(reading: &RecResult) -> (String, Vec<f32>) {
         .get(start..end)
         .filter(|_| reading.char_confidences.len() == chars.len())
         .map_or_else(|| vec![reading.confidence; end - start], <[f32]>::to_vec);
-    (text, confs)
+    // 位置对不上时不给
+    let centers = reading
+        .char_centers
+        .get(start..end)
+        .filter(|_| reading.char_centers.len() == chars.len())
+        .map_or_else(Vec::new, <[f32]>::to_vec);
+    (text, confs, centers)
 }
 
 /// 采用英文模型的文字之后，每个字的概率怎么给：字母数字标点沿用多语言模型对应那个字的概率
@@ -286,7 +292,7 @@ pub(crate) struct Settled {
 
 /// 把多语言和英文两个读法合成这一行最终的读法。
 pub(crate) fn settle(multilingual: RecResult, english: &RecResult) -> Settled {
-    let (english_text, english_confs) = trim_reading(english);
+    let (english_text, english_confs, english_centers) = trim_reading(english);
     let verdict = judge(&multilingual.text, &english_text);
     let recheck = LineRecheck {
         multilingual: multilingual.text.clone(),
@@ -303,6 +309,8 @@ pub(crate) fn settle(multilingual: RecResult, english: &RecResult) -> Settled {
             ),
             text: english_text,
             confidence: multilingual.confidence,
+            // 文字换成了英文模型的，位置跟着它那一遍走
+            char_centers: english_centers,
         }
     } else {
         multilingual
@@ -468,6 +476,7 @@ mod tests {
             text: text.to_owned(),
             confidence,
             char_confidences: vec![confidence; text.chars().count()],
+            char_centers: (0..text.chars().count()).map(|i| i as f32 / 10.0).collect(),
         }
     }
 
@@ -622,11 +631,13 @@ mod tests {
             text: "B/LNo：A1".to_owned(),
             confidence: 0.9,
             char_confidences: vec![0.91, 0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.98],
+            char_centers: vec![0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75],
         };
         let english = RecResult {
             text: "B/L No: A1".to_owned(),
             confidence: 0.6,
             char_confidences: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.15],
+            char_centers: vec![0.04, 0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84, 0.94],
         };
         let settled = settle(multilingual, &english);
         assert_eq!(settled.verdict, Verdict::Adopt);
@@ -640,6 +651,9 @@ mod tests {
         assert!(settled.recheck.adopted);
         assert_eq!(settled.recheck.multilingual, "B/LNo：A1");
         assert_eq!(settled.recheck.english, "B/L No: A1");
+        // 文字换成了英文模型的，每个字的位置也跟着它那一遍
+        assert_eq!(settled.result.char_centers[..3], [0.04, 0.14, 0.24]);
+        assert_eq!(settled.result.char_centers.len(), 10);
     }
 
     #[test]

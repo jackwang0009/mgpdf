@@ -45,6 +45,9 @@ pub struct RecResult {
     pub confidence: f32,
     /// 每个输出字符对应的概率，与 `text.chars()` 一一对应。
     pub char_confidences: Vec<f32>,
+    /// 每个字符认出来的位置，占行图宽度的比例（0 是左边，1 是右边），与 `text.chars()` 一一对应。
+    /// [`ctc_greedy_decode`] 给的是第几步（见那里），[`Recognizer::recognize`] 换成了比例。
+    pub char_centers: Vec<f32>,
 }
 
 pub(crate) struct Recognizer {
@@ -132,10 +135,13 @@ impl Recognizer {
             let w = w.clamp(32, self.params.max_width.max(32));
 
             let mut input = vec![0f32; chunk.len() * 3 * h * w];
+            // 每张行图在补齐到 w 宽的输入里实际占多宽
+            let mut used = Vec::with_capacity(chunk.len());
             for (slot, &i) in chunk.iter().enumerate() {
                 let crop = &crops[i];
                 let ratio = crop.width as f32 / crop.height.max(1) as f32;
                 let rw = ((h as f32 * ratio).ceil() as usize).clamp(1, w);
+                used.push(rw);
                 let resized = crop.resize_bilinear(rw, h);
                 fill_chw(
                     &resized,
@@ -171,12 +177,23 @@ impl Recognizer {
             }
             for (slot, &i) in chunk.iter().enumerate() {
                 let logits = &data[slot * steps * classes..(slot + 1) * steps * classes];
-                results[i] = Some(ctc_greedy_decode(logits, steps, classes, &self.table));
+                let mut result = ctc_greedy_decode(logits, steps, classes, &self.table);
+                for center in &mut result.char_centers {
+                    *center = step_fraction(*center, steps, w, used[slot]);
+                }
+                results[i] = Some(result);
             }
         }
         let results = results.into_iter().flatten().collect();
         Ok((results, Millis::since(started)))
     }
+}
+
+/// CTC 的第几步换成占行图宽度的比例。`steps` 步平分整个输入宽度 `input_width`（步长从真实的输出形状算），
+/// 行图只占左边的 `image_width`，右边是补的零。`position` 可以是小数：第 t 步的中间是 t + 0.5。
+fn step_fraction(position: f32, steps: usize, input_width: usize, image_width: usize) -> f32 {
+    let x = position * input_width as f32 / steps.max(1) as f32;
+    (x / image_width.max(1) as f32).clamp(0.0, 1.0)
 }
 
 /// 模型输出的类别数（最后一维）；形状动态时返回 `None`。
@@ -224,14 +241,18 @@ fn build_table(chars: Vec<String>, classes: Option<usize>) -> Result<Vec<String>
 }
 
 /// CTC 贪心解码：逐时间步取最大类别，去重复、去 blank（下标 0）。
+///
+/// `char_centers` 给的是步数坐标：一个字连着几步都是它时，取这几步的中间（第 t 步占 t 到 t + 1）。字典里
+/// 个别条目是两个码位（国旗之类），每个码位各记一项、平分这一段，`char_confidences` 和 `text.chars()`
+/// 总是一样多。
 pub(crate) fn ctc_greedy_decode(
     logits: &[f32],
     steps: usize,
     classes: usize,
     table: &[String],
 ) -> RecResult {
-    let mut text = String::new();
-    let mut confs = Vec::new();
+    // 认出来的每一个字典条目：第几个类别、概率、从第几步到第几步（左闭右开）
+    let mut found: Vec<(usize, f32, usize, usize)> = Vec::new();
     let mut prev = usize::MAX;
     for t in 0..steps {
         let row = &logits[t * classes..(t + 1) * classes];
@@ -241,14 +262,29 @@ pub(crate) fn ctc_greedy_decode(
                 .fold((0usize, &f32::NEG_INFINITY), |best, (i, v)| {
                     if v > best.1 { (i, v) } else { best }
                 });
-        if idx != 0
-            && idx != prev
-            && let Some(ch) = table.get(idx)
-        {
-            text.push_str(ch);
-            confs.push(val.clamp(0.0, 1.0));
+        if idx != 0 {
+            if idx != prev {
+                found.push((idx, val.clamp(0.0, 1.0), t, t + 1));
+            } else if let Some(last) = found.last_mut() {
+                last.3 = t + 1;
+            }
         }
         prev = idx;
+    }
+    let mut text = String::new();
+    let mut confs = Vec::with_capacity(found.len());
+    let mut centers = Vec::with_capacity(found.len());
+    for (idx, conf, from, to) in found {
+        let Some(entry) = table.get(idx) else {
+            continue;
+        };
+        text.push_str(entry);
+        let parts = entry.chars().count();
+        let width = (to - from) as f32 / parts.max(1) as f32;
+        for k in 0..parts {
+            confs.push(conf);
+            centers.push(from as f32 + width * (k as f32 + 0.5));
+        }
     }
     let confidence = if confs.is_empty() {
         0.0
@@ -259,6 +295,7 @@ pub(crate) fn ctc_greedy_decode(
         text,
         confidence,
         char_confidences: confs,
+        char_centers: centers,
     }
 }
 
@@ -311,6 +348,31 @@ mod tests {
         assert_eq!(r.text, "AAB ");
         assert_eq!(r.char_confidences.len(), 4);
         assert!((r.confidence - (0.8 + 0.6 + 0.9 + 0.7) / 4.0).abs() < 1e-6);
+        // 第一个 A 占第 0、1 步，中间是 1；隔着 blank 的第二个 A 是第 3 步；B 占第 4、5 步；空格第 6 步
+        assert_eq!(r.char_centers, [1.0, 3.5, 5.0, 6.5]);
+    }
+
+    #[test]
+    fn a_dictionary_entry_of_two_code_points_counts_as_two_chars() {
+        let table: Vec<String> = ["", "\u{1F1E8}\u{1F1F3}", "A"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let logits = [0.0, 0.9, 0.1, 0.0, 0.9, 0.1, 0.0, 0.1, 0.8];
+        let r = ctc_greedy_decode(&logits, 3, 3, &table);
+        assert_eq!(r.text.chars().count(), 3);
+        assert_eq!(r.char_confidences.len(), 3);
+        assert_eq!(r.char_centers, [0.5, 1.5, 2.5]);
+    }
+
+    #[test]
+    fn steps_map_to_fractions_of_the_line_image() {
+        // 输入补到 320 宽、40 步（步长 8），行图只占左边 160
+        assert_eq!(step_fraction(0.5, 40, 320, 160), 0.025);
+        assert_eq!(step_fraction(10.0, 40, 320, 160), 0.5);
+        assert_eq!(step_fraction(39.5, 40, 320, 160), 1.0, "补齐的部分算到行尾");
+        // 步长不是 8 也一样按实际的形状算
+        assert_eq!(step_fraction(5.0, 20, 320, 320), 0.25);
     }
 
     #[test]

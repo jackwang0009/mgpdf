@@ -84,6 +84,8 @@ LEADINGS = [1.35, 1.5, 1.7]
 DOCS = {"zh": ["contract", "invoice", "notice"], "en": ["bl", "packing", "invoice"], "mixed": ["bl", "invoice"]}
 SCAN_VARIANTS = ["clean", "noise", "rot", "noiserot"]
 ALL_SETS = ["scan300", "scan200", "orient", "photo", "speed"]
+# 版面评测的页（layout_pages.py），默认不出：原来几套样本画出来和以前一字不差
+EXTRA_SETS = ["layout"]
 
 BLACK = (0, 0, 0)
 RED = (200, 30, 30)
@@ -385,6 +387,10 @@ class TextLine:
     font: str
     size: float
     under_seal: bool = False
+    # 下面几样只进 gt.json（版面评测用），不进 Label.txt 和 meta.json
+    para: int = -1  # 第几段：同一段的几行一样
+    chars: list[tuple[float, float]] = field(default_factory=list)  # 每个字占的横向范围（母版像素）
+    middle: float = 0.0  # 这一行墨迹的中线（母版像素 y）
 
 
 @dataclass
@@ -789,6 +795,14 @@ class Layout:
         self.width = MASTER_W - 2 * MARGIN_PT * U
         self.lines: list[TextLine] = []
         self.seal_box: tuple[float, float, float, float] | None = None
+        # 版面标注（只进 gt.json）：段落号、画了线的表格、印章
+        self.para = -1
+        self.tables: list[dict[str, object]] = []
+        self.stamps: list[dict[str, object]] = []
+
+    def new_para(self) -> int:
+        self.para += 1
+        return self.para
 
     def put(self, x: float, y: float, text: str, font_key: str, size: float, kind: str, color: tuple[int, int, int]) -> None:
         absent = [ch for ch in set(text) if not has_glyph(font_key, ch)]
@@ -798,7 +812,10 @@ class Layout:
         self.draw.text((x, y), text, font=font, fill=color)
         l, t, r, b = self.draw.textbbox((x, y), text, font=font)
         pad = LABEL_PAD_PT * U
-        self.lines.append(TextLine(text, (l - pad, t - pad, r + pad, b + pad), kind, font_key, size))
+        # 每个字占的位置：按排版的步进宽（前缀的长度）算，和画出来的一致
+        xs = [x + self.draw.textlength(text[:i], font=font) for i in range(len(text) + 1)]
+        self.lines.append(TextLine(text, (l - pad, t - pad, r + pad, b + pad), kind, font_key, size,
+                                   para=self.para, chars=list(zip(xs[:-1], xs[1:])), middle=(t + b) / 2))
 
     def flow(self, b: Flow) -> None:
         font = font_at(b.font, b.size)
@@ -806,6 +823,8 @@ class Layout:
         gap = SEGMENT_GAP_PT * U
         # 带字段空当的行不折行（放不下就报错，让写模板的人去调）；其余的按版心宽度折行。
         pieces = [b.text] if "    " in b.text else wrap(b.text, font, self.width, self.draw)
+        if "    " not in b.text:
+            self.new_para()
         for piece in pieces:
             segments = piece.split("    ")
             total = sum(self.draw.textlength(s, font=font) for s in segments) + gap * (len(segments) - 1)
@@ -820,6 +839,8 @@ class Layout:
                 cursor = self.left
             for seg in segments:
                 if seg:
+                    if len(segments) > 1:
+                        self.new_para()
                     self.put(cursor, self.y, seg, b.font, b.size, b.kind, b.color)
                 cursor += self.draw.textlength(seg, font=font) + gap
             self.y += b.size * leading * U
@@ -836,15 +857,24 @@ class Layout:
         for w in b.widths:
             xs.append(xs[-1] + w * unit)
         top = self.y
-        for row in b.rows:
+        cells: list[dict[str, object]] = []
+        for ri, row in enumerate(b.rows):
             for ci, cell in enumerate(row):
                 cell = cell.strip()
+                lines: list[int] = []
+                cells.append({"row": ri, "column": ci, "row_span": 1, "column_span": 1, "lines": lines,
+                              "box": (xs[ci], top + ri * row_h, xs[ci + 1], top + (ri + 1) * row_h)})
                 if not cell:
                     continue
                 if self.draw.textlength(cell, font=font) > xs[ci + 1] - xs[ci] - 2 * pad_x - (0 if b.ruled else 6 * U):
                     raise ValueError(f"{self.spec.name}：单元格放不下第 {ci + 1} 列")
+                self.new_para()
+                lines.append(len(self.lines))
                 self.put(xs[ci] + pad_x, self.y + pad_y, cell, b.font, b.size, "cell", BLACK)
             self.y += row_h
+        if b.ruled:
+            self.tables.append({"box": (xs[0], top, xs[-1], top + len(b.rows) * row_h),
+                                "rows": len(b.rows), "columns": len(b.widths), "cells": cells})
         if b.ruled:
             lw = max(1, int(round(0.75 * U)))
             for ri in range(len(b.rows) + 1):
@@ -894,6 +924,7 @@ class Layout:
         region = self.img.crop((x0, y0, x0 + size, y0 + size))
         self.img.paste(ImageChops.multiply(region, layer), (x0, y0))
         self.seal_box = (cx - r, cy - r, cx + r, cy + r)
+        self.stamps.append({"quad": box_quad(self.seal_box), "shape": "round", "ink": "red"})
         for line in self.lines:
             lx0, ly0, lx1, ly1 = line.box
             # 圆和矩形有没有重叠：圆心到矩形最近点的距离
@@ -1015,6 +1046,38 @@ class Emitted:
     label: str  # Label.txt 里的一行
     stem: str
     info: dict[str, object]
+    truth: dict[str, object] = field(default_factory=dict)  # gt.json 里的版面标注
+
+
+def ground_truth(layout: "Layout", mapper: Mapper, turn: int, color: bool) -> dict[str, object]:
+    """版面评测用的标注（gt.json）：坐标经 mapper 换到输出图上。turn 是图整页再顺时针转多少度就正了。"""
+
+    def point(x: float, y: float) -> list[float]:
+        return [round(v, 1) for v in mapper(x, y)]
+
+    lines = []
+    for line in layout.lines:
+        size = line.size * U
+        x0 = line.chars[0][0] if line.chars else line.box[0]
+        a, b = mapper(x0, line.middle), mapper(x0 + size, line.middle)
+        lines.append({
+            "text": line.text,
+            "kind": line.kind,
+            "para": line.para,
+            "em": round(math.hypot(b[0] - a[0], b[1] - a[1]), 2),
+            # 每个字左右两端（中线上）
+            "chars": [point(c0, line.middle) + point(c1, line.middle) for c0, c1 in line.chars],
+            "under_seal": line.under_seal,
+        })
+    tables = [{
+        "quad": [point(x, y) for x, y in box_quad(t["box"])],
+        "rows": t["rows"],
+        "columns": t["columns"],
+        "cells": [{**{k: c[k] for k in ("row", "column", "row_span", "column_span", "lines")},
+                   "quad": [point(x, y) for x, y in box_quad(c["box"])]} for c in t["cells"]],
+    } for t in layout.tables]
+    stamps = [{**s, "quad": [point(x, y) for x, y in s["quad"]]} for s in layout.stamps]
+    return {"turn": turn, "color": color, "lines": lines, "tables": tables, "stamps": stamps}
 
 
 Mapper = Callable[[float, float], list[float]]
@@ -1063,7 +1126,10 @@ def render_page(args: tuple[str, int, str, int, str | None, int | None, list[str
 
     def add(sub: str, stem: str, ext: str, img: Image.Image, mapper: Mapper, variant: str, res: str, **save: object) -> None:
         info = {**base, "variant": variant, "res": res}
-        emitted.append(emit(out, sub, stem, ext, img, annotations(lines, seal_box, mapper), info, **save))
+        done = emit(out, sub, stem, ext, img, annotations(lines, seal_box, mapper), info, **save)
+        turn = {"up180": 180, "cw90": 270, "ccw90": 90}.get(variant, 0)
+        done.truth = {**info, "doc": spec.doc, **ground_truth(layout, mapper, turn, img.mode == "RGB")}
+        emitted.append(done)
 
     # 扫描：母版（或转过的母版）按 2、3 倍取平均缩小到 300、200 dpi。
     rotated: Image.Image | None = None
@@ -1132,14 +1198,15 @@ def main() -> None:
     ap.add_argument("--pages-per-lang", type=int, default=30)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--langs", nargs="+", default=["zh", "en", "mixed"], choices=["zh", "en", "mixed"])
-    ap.add_argument("--sets", nargs="+", default=ALL_SETS, choices=ALL_SETS, help="出哪几套变体")
+    ap.add_argument("--sets", nargs="+", default=ALL_SETS, choices=ALL_SETS + EXTRA_SETS, help="出哪几套变体")
+    ap.add_argument("--layout-pages", type=int, default=None, help="版面页每种最多几页（默认全部）")
     ap.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1), help="并行的进程数")
     args = ap.parse_args()
     out = Path(args.out)
     (out / "images").mkdir(parents=True, exist_ok=True)
     (out / "speed").mkdir(parents=True, exist_ok=True)
 
-    page_sets = [s for s in args.sets if s != "speed"]
+    page_sets = [s for s in args.sets if s not in ("speed", "layout")]
     tasks: list[tuple[str, int, str, int, str | None, int | None, list[str]]] = []
     if page_sets:
         for lang in args.langs:
@@ -1150,21 +1217,31 @@ def main() -> None:
         tasks.append((str(out), args.seed, "en", 902, "bl", None, ["speed"]))
         tasks.append((str(out), args.seed, "en", 903, "packing", 30, ["speed"]))
 
+    layout_tasks = []
+    if "layout" in args.sets:
+        import layout_pages
+
+        (out / "layout").mkdir(parents=True, exist_ok=True)
+        layout_tasks = layout_pages.tasks(str(out), args.seed, args.layout_pages)
     if args.jobs > 1:
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             results = list(pool.map(render_page, tasks))
+            layout_results = list(pool.map(layout_pages.render, layout_tasks)) if layout_tasks else []
     else:
         results = [render_page(t) for t in tasks]
+        layout_results = [layout_pages.render(t) for t in layout_tasks]
 
-    labels: dict[str, list[str]] = {"images": [], "speed": []}
+    labels: dict[str, list[str]] = {"images": [], "speed": [], "layout": []}
     langs: dict[str, str] = {}
     meta_pages: dict[str, object] = {}
     meta_images: dict[str, object] = {}
+    truth: dict[str, dict[str, object]] = {}
     for task, (page_info, emitted) in zip(tasks, results):
         key = emitted[0].info["page"] if emitted else None
         for e in emitted:
             sub = e.file.split("/")[0]
             labels[sub].append(e.label)
+            truth.setdefault(sub, {})[e.stem] = e.truth
             if sub == "images":
                 langs[e.stem] = str(e.info["lang"])
                 meta_images[e.stem] = {k: v for k, v in e.info.items() if k != "lang"}
@@ -1173,9 +1250,13 @@ def main() -> None:
                 meta_pages[e.stem] = page_info
         if key is not None and task[4] is None:
             meta_pages[str(key)] = page_info
+    for _, emitted in layout_results:
+        for e in emitted:
+            labels["layout"].append(e.label)
+            truth.setdefault("layout", {})[e.stem] = e.truth
     for sub, lines in labels.items():
         if lines:
-            (out / ("Label.txt" if sub == "images" else "speed/Label.txt")).write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8")
+            (out / ("Label.txt" if sub == "images" else f"{sub}/Label.txt")).write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8")
     if langs:
         (out / "langs.json").write_text(json.dumps(dict(sorted(langs.items())), ensure_ascii=False, indent=1), encoding="utf-8")
     meta = {
@@ -1192,8 +1273,12 @@ def main() -> None:
         "images": dict(sorted(meta_images.items())),
     }
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    for sub, images in truth.items():
+        path = out / ("gt.json" if sub == "images" else f"{sub}/gt.json")
+        path.write_text(json.dumps(dict(sorted(images.items())), ensure_ascii=False), encoding="utf-8")
     n_text = sum(1 for p in meta_pages.values() for a in p["anns"] if a["kind"] != "seal")  # type: ignore[index]
-    print(f"底页 {len(meta_pages)} 个（文字行共 {n_text} 条），图 {len(meta_images)} 张，写入 {out}")
+    extra = f"，版面页图 {len(labels['layout'])} 张" if labels["layout"] else ""
+    print(f"底页 {len(meta_pages)} 个（文字行共 {n_text} 条），图 {len(meta_images)} 张{extra}，写入 {out}")
 
 
 if __name__ == "__main__":

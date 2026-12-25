@@ -15,8 +15,10 @@ pub mod image;
 pub mod line_lang;
 pub mod models;
 mod orientation;
+pub(crate) mod positions;
 pub mod rec;
 pub mod runtime;
+mod segments;
 
 use std::ops::{Add, AddAssign};
 use std::path::{Path, PathBuf};
@@ -41,7 +43,9 @@ use self::geometry::quad_sides;
 use self::image::RgbImage;
 use self::line_lang::EnglishState;
 use self::orientation::{GlyphRows, LineSample, Orientation};
+use self::positions::LineInk;
 use self::rec::Recognizer;
+use crate::layout::{self, PageLayout};
 
 /// OCR 模块的错误。
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +216,10 @@ pub struct OcrLine {
     pub low_confidence: bool,
     /// 每个字符的概率，与 `text.chars()` 对应。
     pub char_confidences: Vec<f32>,
+    /// 每个字符沿着这一行从哪到哪，与 `text.chars()` 对应：0 是行首那条边（`quad` 第一点到第四点），1 是行尾那条边，
+    /// 从小到大、不重叠。定不出来时是空的。
+    #[serde(default)]
+    pub chars: Vec<[f32; 2]>,
     /// 检测打分（DB 框内平均概率）。
     pub det_score: f32,
     /// 方向分类判定为 180° 并已翻转后识别。
@@ -223,12 +231,21 @@ pub struct OcrLine {
     pub recheck: Option<LineRecheck>,
 }
 
+/// 一行行图上的墨迹和穿过它的表格线（[`segments::crossings`]）。
+type RowInk = (LineInk, Vec<(f32, f32)>);
+
 /// 各阶段耗时。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageTimings {
     /// 输入位图转内部 RGB。
     pub convert: Millis,
     pub det: DetTimings,
+    /// 找表格线和章、接行（[`segments`]）。
+    #[serde(default, skip_serializing_if = "Millis::is_zero")]
+    pub segment: Millis,
+    /// 版面分析（段落、表格、印章；[`crate::layout`]）。
+    #[serde(default, skip_serializing_if = "Millis::is_zero")]
+    pub layout: Millis,
     /// 透视裁切。
     pub crop: Millis,
     pub cls: Millis,
@@ -262,6 +279,9 @@ pub struct OcrResult {
     pub width: u32,
     pub height: u32,
     pub lines: Vec<OcrLine>,
+    /// 版面：段落、表格、印章（见 [`crate::layout`]）。
+    #[serde(default)]
+    pub layout: PageLayout,
     /// 检测到但识别置信度低于 `drop_score` 而丢弃的行数。
     pub dropped: usize,
     /// 方向复核了几行（正着、倒着各识别一次；见 `cls::needs_verify`）。
@@ -391,6 +411,31 @@ impl OcrEngine {
         let (boxes, det_timings) = self.detector.detect(&img)?;
         timings.det = det_timings;
 
+        // 画出来的横线、竖线和章：接行、断行和版面分析都要
+        let t = Instant::now();
+        let text_height = layout::text_height(&boxes, img.width.max(img.height));
+        let quads: Vec<Quad> = boxes.iter().map(|b| b.quad).collect();
+        // 页面上字行走的方向；放倒的页上字行是竖着走的
+        let axis = segments::page_axis(&boxes);
+        let sideways = axis.1.abs() > axis.0.abs();
+        let scan = layout::guarded("找表格线和章", || {
+            layout::scan(&img, &quads, text_height, sideways)
+        })
+        .unwrap_or_default();
+        // 接行：同一条基线上被检测切开的几段接成一个框，一起识别（见 [`segments`]）
+        let merged = layout::guarded("接行", || {
+            // 章上的字不和别的字接在一起；量空白时压在上面的章当它不在
+            let stamped: Vec<bool> = boxes
+                .iter()
+                .map(|b| layout::stamp::stamped_by(&img, &scan.seals, &b.quad).is_some())
+                .collect();
+            let clean = (!scan.seals.is_empty()).then(|| layout::stamp::whiten(&img, &scan.seals));
+            let image = clean.as_ref().unwrap_or(&img);
+            segments::merge(image, boxes.clone(), &stamped, &scan.rules)
+        });
+        let boxes = merged.unwrap_or(boxes);
+        timings.segment = Millis::since(t);
+
         let t = Instant::now();
         let mut crops = Vec::with_capacity(boxes.len());
         let mut vertical = Vec::with_capacity(boxes.len());
@@ -451,6 +496,16 @@ impl OcrEngine {
             .iter()
             .map(|r| !r.text.is_empty() && r.confidence >= self.config.drop_score)
             .collect();
+        // 定每个字的位置要看行图上的墨迹；按行复核会把挑中的行图拿走，先算
+        let inks: Vec<Option<RowInk>> = (0..crops.len())
+            .map(|i| {
+                kept[i].then(|| {
+                    let quad = orientation::reading_quad(boxes[i].quad, vertical[i], rotated[i]);
+                    let crossings = segments::crossings(&quad, &scan.rules);
+                    (LineInk::new(&crops[i], &crossings), crossings)
+                })
+            })
+            .collect();
         let mut rechecks: Vec<Option<LineRecheck>> = vec![None; rec_results.len()];
         let mut recheck_summary = RecheckSummary::default();
         if let Some(recheck) = &self.config.line_recheck {
@@ -481,22 +536,46 @@ impl OcrEngine {
 
         let mut lines = Vec::with_capacity(boxes.len());
         let mut dropped = 0usize;
+        let mut split = false;
         for (i, (b, r)) in boxes.into_iter().zip(rec_results).enumerate() {
             if r.text.is_empty() || r.confidence < self.config.drop_score {
                 dropped += 1;
                 continue;
             }
-            lines.push(OcrLine {
+            let chars = inks[i].as_ref().map_or_else(Vec::new, |(ink, _)| {
+                positions::intervals(&r.text, &r.char_centers, ink)
+            });
+            let line = OcrLine {
                 quad: orientation::reading_quad(b.quad, vertical[i], rotated[i]),
                 low_confidence: r.confidence < self.config.low_confidence,
                 text: r.text,
                 confidence: r.confidence,
                 char_confidences: r.char_confidences,
+                chars,
                 det_score: b.score,
                 rotated_180: rotated[i],
                 vertical: vertical[i],
                 recheck: rechecks[i].take(),
-            });
+            };
+            // 断行：隔着大空当、表格线的两栏分开
+            match &inks[i] {
+                Some((ink, crossings)) if segments::along_page(&b.quad, axis) => {
+                    let parts =
+                        segments::split_line(line, ink, crossings, self.config.low_confidence);
+                    split |= parts.len() > 1;
+                    for part in parts {
+                        if part.confidence < self.config.drop_score {
+                            dropped += 1;
+                        } else {
+                            lines.push(part);
+                        }
+                    }
+                }
+                _ => lines.push(line),
+            }
+        }
+        if split {
+            det::sort_by_top_left(&mut lines, |line| geometry::order_quad(line.quad)[0]);
         }
 
         // 整页的方向和倾斜（见 [`orientation`]）
@@ -520,7 +599,10 @@ impl OcrEngine {
         if let Some(page) = direction.filter(|&d| d == 0 || turn == Some(d)) {
             for (line, sample) in lines.iter_mut().zip(&samples) {
                 if sample.chars < orientation::MIN_CHARS {
-                    line.quad = orientation::oriented(line.quad, page);
+                    let quad = orientation::oriented(line.quad, page);
+                    let quarters = (0..4).find(|&k| line.quad[k] == quad[0]).unwrap_or(0);
+                    line.chars = positions::turned(&line.chars, quarters);
+                    line.quad = quad;
                 }
             }
         }
@@ -530,6 +612,32 @@ impl OcrEngine {
                 orientation::turned_point(line.quad[0], turn)
             });
         }
+        // 版面：段落、表格、印章
+        let t = Instant::now();
+        // 圆章的框照扶正以后的样子摆
+        let turned_seals = (turn.is_some() || skew.is_some())
+            .then(|| {
+                let angle = f32::from(turn.unwrap_or(0)) + skew.unwrap_or(0.0);
+                layout::guarded("找章", || layout::stamp::find(&img, angle))
+            })
+            .flatten();
+        let marks = layout::PageMarks {
+            image: &img,
+            rules: &scan.rules,
+            seals: turned_seals.as_deref().unwrap_or(&scan.seals),
+            turn: turn.unwrap_or(0),
+        };
+        let layout = layout::guarded("版面分析", || layout::analyze(&marks, &lines))
+            .flatten()
+            .filter(|found| {
+                let whole = found.covers(lines.len());
+                if !whole {
+                    tracing::warn!("版面分析漏了行或者重了行");
+                }
+                whole
+            })
+            .unwrap_or_else(|| PageLayout::plain(&lines));
+        timings.layout = Millis::since(t);
         timings.total = Millis::since(total);
         tracing::debug!(
             lines = lines.len(),
@@ -551,6 +659,7 @@ impl OcrEngine {
             width: view.width(),
             height: view.height(),
             lines,
+            layout,
             dropped,
             orientation_checked: to_check.len(),
             orientation_overruled: overruled,

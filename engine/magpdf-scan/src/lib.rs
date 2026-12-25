@@ -4,6 +4,7 @@
 //! 本 crate 不含 `unsafe`：ONNX Runtime 通过 `ort` 的安全 API 调用，动态库在运行时加载。
 #![forbid(unsafe_code)]
 
+pub mod layout;
 pub mod ocr;
 
 pub use ocr::{
