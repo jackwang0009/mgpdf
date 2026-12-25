@@ -1123,14 +1123,22 @@ fn refusals_leave_the_document_as_it_was() {
         assert!(session.history().entries.is_empty());
         assert_eq!(shown(&session, 0).bgra(), before.bgra());
 
-        // 识别出的文字层
+        // 识别出的文字层（一行整行拉伸，一行带每个字的位置）
         let layer = OcrLayer {
             engine: "test".to_owned(),
             lang: "en".to_owned(),
-            lines: vec![OcrLayerLine {
-                text: "hidden".to_owned(),
-                quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 20.0), (10.0, 20.0)],
-            }],
+            lines: vec![
+                OcrLayerLine {
+                    text: "hidden".to_owned(),
+                    quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 20.0), (10.0, 20.0)],
+                    chars: Vec::new(),
+                },
+                OcrLayerLine {
+                    text: "AB".to_owned(),
+                    quad: [(10.0, 30.0), (60.0, 30.0), (60.0, 40.0), (10.0, 40.0)],
+                    chars: vec![[0.0, 0.2], [0.8, 1.0]],
+                },
+            ],
         };
         let (ocr, _) = session.set_ocr_layer(1, &layer).unwrap();
         assert_eq!(refusal(session.copy(&[ocr])), "识别出的文字层不能复制");

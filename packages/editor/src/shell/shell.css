@@ -3439,7 +3439,8 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-ocr-lines {
   flex: 1;
-  min-height: 60px;
+  /* 至少露出六行左右；面板放不下时整个面板滚动 */
+  min-height: 150px;
   margin: 0;
   padding: 0;
   overflow: auto;
@@ -3451,6 +3452,15 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-line {
   display: flex;
   align-items: center;
+}
+/* 段和段之间、表格、印章前后留一点缝 */
+.mg-ocr-lines > li + li {
+  margin-top: 4px;
+}
+.mg-ocr-group-lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 .mg-ocr-line-text {
   flex: 1;
@@ -3466,19 +3476,27 @@ button.mg-history-step:not(:disabled):hover {
   font: inherit;
   text-align: left;
 }
+.mg-ocr-table .mg-ocr-line-text,
+.mg-ocr-stamp .mg-ocr-line-text {
+  padding-left: 16px;
+}
 .mg-ocr-line-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 给把握不大的字下面的点线留出地方 */
+  line-height: 1.6;
 }
 .mg-ocr-line:hover,
-.mg-ocr-line.mg-on {
+.mg-ocr-line.mg-on,
+.mg-ocr-heading.mg-on {
   background: var(--mg-control-active);
 }
 .mg-ocr-line.mg-hit .mg-ocr-line-label {
   box-shadow: inset 0 -2px 0 var(--mg-search-highlight);
 }
-.mg-ocr-line.mg-on .mg-ocr-line-text {
+.mg-ocr-line.mg-on .mg-ocr-line-text,
+.mg-ocr-heading.mg-on .mg-ocr-heading-title {
   box-shadow: inset 2px 0 0 var(--mg-search-highlight);
 }
 /* 置信度低的行：前面一个小点，提示核对 */
@@ -3489,9 +3507,41 @@ button.mg-history-step:not(:disabled):hover {
   border-radius: 50%;
   background: var(--mg-danger);
 }
-.mg-ocr-line-copy {
+/* 把握不大的字：下面一条点线 */
+.mg-ocr-low-char {
+  text-decoration: underline dotted var(--mg-danger);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+}
+/* 表格、印章的标题行：名称（点了在页面上标出来）和右边的按钮 */
+.mg-ocr-heading {
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-ocr-heading-title {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--mg-row-height);
+  overflow: hidden;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text-muted);
+  font: inherit;
+  font-size: var(--mg-font-size-small);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-ocr-heading-title:hover,
+.mg-ocr-heading.mg-on .mg-ocr-heading-title {
+  color: var(--mg-text);
+}
+.mg-ocr-line-copy,
+.mg-ocr-paragraph-copy,
+.mg-ocr-heading-action {
   flex: none;
-  visibility: hidden;
   height: 20px;
   margin-right: 4px;
   padding: 0 6px;
@@ -3501,13 +3551,31 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text-muted);
   font: inherit;
   font-size: var(--mg-font-size-small);
+  white-space: nowrap;
+}
+/* 行上的按钮指着这一行、或者键盘走到这一行时才露出来 */
+.mg-ocr-line-copy {
+  visibility: hidden;
+}
+.mg-ocr-paragraph-copy {
+  display: none;
 }
 .mg-ocr-line:hover .mg-ocr-line-copy,
-.mg-ocr-line-copy:focus-visible {
+.mg-ocr-line:focus-within .mg-ocr-line-copy {
   visibility: visible;
 }
-.mg-ocr-line-copy:hover {
+/* 「复制整段」在段的第一行上，指着这一段的哪一行都露出来 */
+.mg-ocr-paragraph:hover .mg-ocr-paragraph-copy,
+.mg-ocr-paragraph:focus-within .mg-ocr-paragraph-copy {
+  display: inline-block;
+}
+.mg-ocr-line-copy:hover,
+.mg-ocr-paragraph-copy:hover,
+.mg-ocr-heading-action:hover:not(:disabled) {
   color: var(--mg-text);
+}
+.mg-ocr-heading-action:disabled {
+  opacity: 0.5;
 }
 /* 字体面板：顶上一行进度或汇总，中间是列表（自己滚动），缺失的说明贴在最下面。警告色用查找高亮的黄（没有单独的警告色变量） */
 .mg-fonts-panel .mg-panel-body {

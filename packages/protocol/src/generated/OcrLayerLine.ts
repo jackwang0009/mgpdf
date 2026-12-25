@@ -4,4 +4,9 @@
  * 文字层里的一行：识别出的文字和它在页面上的四点框（同 [`OcrResultLine`]，以可见页面左上角为原点，
  * pt，y 向下；左上、右上、右下、左下）。
  */
-export type OcrLayerLine = { text: string, quad: [[number, number], [number, number], [number, number], [number, number]], };
+export type OcrLayerLine = { text: string, quad: [[number, number], [number, number], [number, number], [number, number]], 
+/**
+ * 每个字沿着这一行从哪到哪（同 [`OcrResultLine::chars`]）：给了就把看不见的字放在图上那个字的位置，不给就按
+ * 整行拉伸。个数和 `text` 的字符数对不上、数不合法时按没给处理。
+ */
+chars?: Array<[number, number]>, };

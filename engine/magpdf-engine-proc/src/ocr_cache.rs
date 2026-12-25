@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use magpdf_ipc::messages::{OcrLanguage, OcrResultLine};
+use magpdf_ipc::messages::{OcrBlock, OcrLanguage, OcrResultLine, OcrStamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -21,9 +21,11 @@ use sha2::{Digest, Sha256};
 pub const LIMIT: u64 = 1 << 30;
 /// 多久没用过的删掉。
 pub const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-/// 文件格式的版本。2：行框改成按读的方向排（左上、右上、右下、左下指这行字的角），加上整页的方向、倾斜。旧版本
-/// 的文件当没有。
-const FMT: u32 = 2;
+/// 文件格式的版本。2：行框改成按读的方向排（左上、右上、右下、左下指这行字的角），加上整页的方向、倾斜。3：加上
+/// 每个字的位置、把握不大的字、版面和印章。旧版本的文件当没有。
+///
+/// 接行、断行、版面分析的规则改了、同一页的结果会不一样时，也要加一：键只认模型，认不出规则换过。
+const FMT: u32 = 3;
 
 /// 一个缓存文件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +39,9 @@ pub struct Entry {
     pub width: f32,
     pub height: f32,
     pub lines: Vec<OcrResultLine>,
+    /// 版面和印章（`ocr.page` 的 `blocks`、`stamps`）。
+    pub blocks: Vec<OcrBlock>,
+    pub stamps: Vec<OcrStamp>,
     /// 整页的方向和倾斜（`ocr.page` 的 `turn`、`skew`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u16>,
@@ -59,8 +64,19 @@ impl Entry {
             width,
             height,
             lines,
+            blocks: Vec::new(),
+            stamps: Vec::new(),
             turn: None,
             skew: None,
+        }
+    }
+
+    /// 带上版面和印章。
+    pub fn laid_out(self, blocks: Vec<OcrBlock>, stamps: Vec<OcrStamp>) -> Self {
+        Self {
+            blocks,
+            stamps,
+            ..self
         }
     }
 
@@ -69,8 +85,8 @@ impl Entry {
         Self { turn, skew, ..self }
     }
 
-    /// 行框换算到现在的页面尺寸（图像一样时尺寸几乎一样，差在取整）。
-    pub fn lines_for(&self, width: f32, height: f32) -> Vec<OcrResultLine> {
+    /// 各个框换算到现在的页面尺寸（图像一样时尺寸几乎一样，差在取整）。
+    pub fn fitted(mut self, width: f32, height: f32) -> Self {
         let sx = if self.width > 0.0 {
             width / self.width
         } else {
@@ -81,13 +97,24 @@ impl Entry {
         } else {
             1.0
         };
-        self.lines
-            .iter()
-            .map(|line| OcrResultLine {
-                quad: line.quad.map(|[x, y]| [x * sx, y * sy]),
-                ..line.clone()
-            })
-            .collect()
+        let fit = |quad: &mut [[f32; 2]; 4]| *quad = quad.map(|[x, y]| [x * sx, y * sy]);
+        for line in &mut self.lines {
+            fit(&mut line.quad);
+        }
+        for block in &mut self.blocks {
+            if let OcrBlock::Table(table) = block {
+                fit(&mut table.quad);
+                for cell in &mut table.cells {
+                    fit(&mut cell.quad);
+                }
+            }
+        }
+        for stamp in &mut self.stamps {
+            fit(&mut stamp.quad);
+        }
+        self.width = width;
+        self.height = height;
+        self
     }
 }
 
@@ -239,6 +266,8 @@ impl OcrCache {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use magpdf_ipc::messages::{OcrStampInk, OcrStampShape, OcrTable, OcrTableCell};
+
     use super::*;
 
     fn line(text: &str, x: f32) -> OcrResultLine {
@@ -247,6 +276,8 @@ mod tests {
             quad: [[x, 10.0], [x + 50.0, 10.0], [x + 50.0, 20.0], [x, 20.0]],
             confidence: 0.9,
             low_confidence: false,
+            chars: Vec::new(),
+            low_chars: Vec::new(),
         }
     }
 
@@ -329,8 +360,8 @@ mod tests {
         assert_eq!(cache.get("abc", "m1", OcrLanguage::English), None);
         assert_eq!(cache.get("nope", "m1", OcrLanguage::Mixed), None);
         // 页面尺寸差一点（取整）时行框按比例换算
-        let scaled = entry.lines_for(400.0, 100.0);
-        assert_eq!(scaled[0].quad[1], [120.0, 10.0]);
+        let scaled = entry.clone().fitted(400.0, 100.0);
+        assert_eq!(scaled.lines[0].quad[1], [120.0, 10.0]);
         fs::write(cache.dir.join("bad.json"), b"{").unwrap();
         assert_eq!(
             cache.get("bad", "m1", OcrLanguage::Mixed),
@@ -389,5 +420,79 @@ mod tests {
             .collect();
         assert_eq!(left, [false, false, true, true]);
         let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn entries_from_before_character_positions_are_ignored() {
+        let cache = scratch("fmt2");
+        let entry = Entry::new(
+            "m1",
+            OcrLanguage::Mixed,
+            200.0,
+            100.0,
+            vec![line("SHIPPER", 10.0)],
+        );
+        cache.put("abc", &entry).unwrap();
+        // 上一版写的文件：没有版面、印章，行里没有字的位置
+        let mut old = serde_json::to_value(&entry).unwrap();
+        old["fmt"] = serde_json::json!(2);
+        old.as_object_mut().unwrap().remove("blocks");
+        old.as_object_mut().unwrap().remove("stamps");
+        for line in old["lines"].as_array_mut().unwrap() {
+            line.as_object_mut().unwrap().remove("chars");
+            line.as_object_mut().unwrap().remove("lowChars");
+        }
+        fs::write(cache.path("abc"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(cache.get("abc", "m1", OcrLanguage::Mixed), None);
+        // 字段都在、版本号是旧的，也不用
+        let mut renumbered = serde_json::to_value(&entry).unwrap();
+        renumbered["fmt"] = serde_json::json!(2);
+        fs::write(cache.path("abc"), serde_json::to_vec(&renumbered).unwrap()).unwrap();
+        assert_eq!(cache.get("abc", "m1", OcrLanguage::Mixed), None);
+        let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn a_page_of_another_size_gets_every_box_rescaled() {
+        let quad = [[10.0, 20.0], [30.0, 20.0], [30.0, 40.0], [10.0, 40.0]];
+        let scaled = [[20.0, 60.0], [60.0, 60.0], [60.0, 120.0], [20.0, 120.0]];
+        let cell = |quad| OcrTableCell {
+            row: 0,
+            column: 0,
+            row_span: 1,
+            column_span: 1,
+            quad,
+            lines: vec![0],
+            text: "格".to_owned(),
+        };
+        let table = |quad| {
+            OcrBlock::Table(OcrTable {
+                quad,
+                rows: 1,
+                columns: 1,
+                cells: vec![cell(quad)],
+            })
+        };
+        let paragraph = OcrBlock::Paragraph {
+            lines: vec![1],
+            text: "段".to_owned(),
+        };
+        let stamp = |quad| OcrStamp {
+            quad,
+            shape: OcrStampShape::Round,
+            ink: OcrStampInk::Red,
+            lines: Vec::new(),
+        };
+        let mut first = line("SHIPPER", 10.0);
+        first.chars = vec![[0.0, 0.1]];
+        let entry = Entry::new("m", OcrLanguage::Mixed, 200.0, 100.0, vec![first.clone()])
+            .laid_out(vec![paragraph.clone(), table(quad)], vec![stamp(quad)]);
+        // 宽变两倍、高变三倍
+        let fitted = entry.fitted(400.0, 300.0);
+        assert_eq!((fitted.width, fitted.height), (400.0, 300.0));
+        assert_eq!(fitted.lines[0].quad[0], [20.0, 30.0]);
+        assert_eq!(fitted.lines[0].chars, first.chars, "按行宽的比例，不用换算");
+        assert_eq!(fitted.blocks, [paragraph, table(scaled)]);
+        assert_eq!(fitted.stamps, [stamp(scaled)]);
     }
 }

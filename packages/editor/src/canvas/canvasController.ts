@@ -40,8 +40,7 @@ import { guideKey, guidesOnPage } from '../document/guides';
 import type { Guide, GuideAxis } from '../document/guides';
 import { linearHitTester } from '../document/hitTest';
 import { mockStyle } from '../document/mockStyle';
-import { findOcrMatches, sameLineRef } from '../document/ocr';
-import type { OcrLineRef } from '../document/ocr';
+import { pageHighlight } from '../document/ocr';
 import { PageLayout } from '../document/pageLayout';
 import {
   IDENTITY_MATRIX,
@@ -406,12 +405,6 @@ export class CanvasController {
   private orderHint: string | null = null;
   /** 从组件面板拖着的东西现在停在哪种不让放的页上（说过的原因）：同一个原因不重复说 */
   private dragRefused: string | null = null;
-  /** 识别文字的查找结果：识别结果和查找词都没变就不重新找（每一帧都要画高亮） */
-  private ocrMatchCache: {
-    readonly pages: DocumentState['ocr'];
-    readonly query: string;
-    readonly matches: readonly OcrLineRef[];
-  } | null = null;
   /** 第一次有尺寸时已经“适合页面”过了 */
   private fitted = false;
   private disposed = false;
@@ -1689,7 +1682,7 @@ export class CanvasController {
       : { x: 0, y: 0 };
     const vp = this.viewport;
     const summary = state.showFrameStats ? state.frameStats : null;
-    const ocr = this.ocrHighlightQuads(view);
+    const ocr = this.ocrHighlightQuads(view, placed);
     const marks = this.fieldMarks(view);
     const snapped = this.snapMarks(view);
     const scene: OverlayScene = {
@@ -2177,45 +2170,24 @@ export class CanvasController {
     );
   }
 
-  /** 识别面板里查找命中的行，换成屏幕坐标的四点框。 */
-  private ocrHighlightQuads(view: ViewState): {
-    matches: Point[][];
-    focus: Point[] | null;
-  } {
+  /** 看得见的各页上，识别面板要标出来的字和框，换成屏幕坐标的四点框。 */
+  private ocrHighlightQuads(
+    view: ViewState,
+    placed: readonly PagePlacement[],
+  ): { matches: Point[][]; focus: Point[][] } {
     const doc = this.document;
     const highlight = doc?.ocrHighlight;
-    if (!doc || !highlight) {
-      this.ocrMatchCache = null;
-      return { matches: [], focus: null };
-    }
-    let cache = this.ocrMatchCache;
-    if (!cache || cache.pages !== doc.ocr || cache.query !== highlight.query) {
-      cache = {
-        pages: doc.ocr,
-        query: highlight.query,
-        matches: findOcrMatches(doc.ocr, highlight.query),
-      };
-      this.ocrMatchCache = cache;
-    }
-    const toScreen = (ref: OcrLineRef): Point[] | null => {
-      const state = doc.ocr?.[ref.page];
-      const line = state?.status === 'done' ? state.lines[ref.line] : undefined;
-      if (!line || ref.page >= this.layout.pageCount) return null;
-      const pageRect = this.layout.pageRect(ref.page);
-      return line.quad.map((p) => docToScreen(view, { x: pageRect.x + p.x, y: pageRect.y + p.y }));
-    };
     const matches: Point[][] = [];
-    for (const ref of cache.matches) {
-      const quad = toScreen(ref);
-      if (quad) matches.push(quad);
+    const focus: Point[][] = [];
+    if (!doc || !highlight) return { matches, focus };
+    for (const { page, docRect } of placed) {
+      const { fill, outline } = pageHighlight(page, doc.ocr?.[page], highlight);
+      const toScreen = (quad: readonly Point[]) =>
+        quad.map((p) => docToScreen(view, { x: docRect.x + p.x, y: docRect.y + p.y }));
+      matches.push(...fill.map(toScreen));
+      focus.push(...outline.map(toScreen));
     }
-    const focus = highlight.focus;
-    // 点了列表里的一行而没有查找词时，那一行也要标出来
-    if (focus && !cache.matches.some((ref) => sameLineRef(ref, focus))) {
-      const quad = toScreen(focus);
-      if (quad) matches.push(quad);
-    }
-    return { matches, focus: focus ? toScreen(focus) : null };
+    return { matches, focus };
   }
 
   private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {

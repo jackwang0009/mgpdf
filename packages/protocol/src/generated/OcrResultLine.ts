@@ -3,4 +3,13 @@
 /**
  * 一行识别结果。quad 是以可见页面左上角为原点的四点框（pt，y 向下）。
  */
-export type OcrResultLine = { text: string, quad: [[number, number], [number, number], [number, number], [number, number]], confidence: number, lowConfidence: boolean, };
+export type OcrResultLine = { text: string, quad: [[number, number], [number, number], [number, number], [number, number]], confidence: number, lowConfidence: boolean, 
+/**
+ * 每个字沿着这一行从哪到哪：0 是行首那条边（第一点到第四点），1 是行尾那条边。和 `text` 的字符（Unicode
+ * 码位，空格也算）一一对应，从小到大、不重叠。定不出位置时是空的，按整行处理。
+ */
+chars: Array<[number, number]>, 
+/**
+ * 把握不大的字在 `text` 里是第几个（码位，从 0 起），从小到大。
+ */
+lowChars: Array<number>, };

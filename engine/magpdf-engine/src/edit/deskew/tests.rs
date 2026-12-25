@@ -258,6 +258,7 @@ fn things_added_later_stay_and_locked_scans_turn() {
         let line = OcrLayerLine {
             text: "扫描件上的字".to_owned(),
             quad: [(20.0, 50.0), (120.0, 50.0), (120.0, 62.0), (20.0, 62.0)],
+            chars: Vec::new(),
         };
         let layer = OcrLayer {
             engine: "test".to_owned(),
@@ -282,6 +283,57 @@ fn things_added_later_stay_and_locked_scans_turn() {
         for id in [code, stamp] {
             let (was, is) = moved(id);
             assert_eq!(is, was, "后来放的不动");
+        }
+    });
+}
+
+/// 带每个字位置的识别文字层跟着扫描图转：转完每个字还在它原来那个字上，文字一字不差。
+#[test]
+fn a_text_layer_with_character_positions_turns_with_the_scan() {
+    with_lib(|lib| {
+        let mut session = open(lib, scan_pdf(&[SCAN], false));
+        let text = "DESKEW POSITIONS 2026";
+        let n = text.chars().count();
+        let line = OcrLayerLine {
+            text: text.to_owned(),
+            quad: [(20.0, 50.0), (170.0, 50.0), (170.0, 62.0), (20.0, 62.0)],
+            chars: (0..n)
+                .map(|i| [i as f32 / n as f32, (i + 1) as f32 / n as f32])
+                .collect(),
+        };
+        let layer = OcrLayer {
+            engine: "test".to_owned(),
+            lang: "en".to_owned(),
+            lines: vec![line],
+        };
+        session.set_ocr_layer(0, &layer).unwrap();
+        // 存盘重开后这一行每个字的字框中心
+        let centers = |session: &Session<'_>| {
+            let saved = session.save_full().unwrap();
+            let document =
+                pdfium_sys::Document::load_shared(session.lib, saved.bytes, None).unwrap();
+            let page = document.load_page(0).unwrap();
+            let chars = page.text().unwrap();
+            let hits = chars.find_all(text, true);
+            assert_eq!(hits.len(), 1, "取出来的字和原文一样");
+            (hits[0].0..hits[0].0 + hits[0].1)
+                .map(|i| {
+                    let b = chars.loose_char_box(i).unwrap();
+                    ((b.left + b.right) * 0.5, (b.bottom + b.top) * 0.5)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = centers(&session);
+        session.deskew_pages(&[(0, 4.0)]).unwrap();
+        let after = centers(&session);
+        assert_eq!(before.len(), after.len());
+        let turn = rotation_about((100.0, 100.0), 4.0);
+        for (i, (&(x, y), &(u, v))) in before.iter().zip(&after).enumerate() {
+            let (p, q) = turn.apply(x, y);
+            assert!(
+                (u - p).hypot(v - q) < 0.1,
+                "第 {i} 个字应在 ({p}, {q})，在 ({u}, {v})"
+            );
         }
     });
 }

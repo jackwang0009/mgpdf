@@ -2,6 +2,7 @@ import type { DocumentFont } from '@magpdf/protocol';
 import { describe, expect, it } from 'vitest';
 import type { PageEditability, PageObjectMarks } from '../document/documentEditor';
 import type { OcrPageState } from '../document/ocr';
+import { ocrDone as ocrResult, ocrLine } from '../document/ocrFixtures';
 import type { StoredTemplate } from './editorHost';
 import { fontsRow, locksRow, pagesRow, scanRow, storedStatus } from './templateCheckRows';
 import type { ScanInput } from './templateCheckRows';
@@ -82,25 +83,11 @@ describe('存为模板时的检查：页面能不能改', () => {
   });
 });
 
-const line = (text: string) => ({
-  text,
-  quad: [
-    { x: 0, y: 0 },
-    { x: 1, y: 0 },
-    { x: 1, y: 1 },
-    { x: 0, y: 1 },
-  ] as const,
-  confidence: 0.9,
-  lowConfidence: false,
-});
-
-const ocrDone = (stale = false, lines = 1): OcrPageState => ({
-  status: 'done',
-  language: 'mixed',
-  lines: Array.from({ length: lines }, (_, i) => line(`第 ${i + 1} 行`)),
-  elapsedMs: 10,
-  stale,
-});
+const ocrDone = (stale = false, lines = 1): OcrPageState =>
+  ocrResult(
+    Array.from({ length: lines }, (_, i) => ocrLine(`第 ${i + 1} 行`)),
+    { stale },
+  );
 
 const running: OcrPageState = { status: 'running', language: 'mixed' };
 

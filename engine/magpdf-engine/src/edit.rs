@@ -8224,6 +8224,7 @@ mod tests {
         crate::ocr_layer::OcrLayerLine {
             text: text.to_owned(),
             quad,
+            chars: Vec::new(),
         }
     }
 
@@ -8481,6 +8482,38 @@ mod tests {
                     && glyph.bottom >= 9.9
                     && glyph.top <= 90.1,
                 "第 {i} 个字在识别框里：{glyph:?}"
+            );
+        }
+        drop(chars);
+        drop(page);
+
+        // 带每个字位置的行，写在同一页上：字沿着显示出来的方向落在各自的位置，页面再转一下位置不变
+        let text = "PLACED 90";
+        let n = text.len() as f32;
+        let mut placed = ocr_line(
+            text,
+            [(10.0, 120.0), (90.0, 120.0), (90.0, 140.0), (10.0, 140.0)],
+        );
+        placed.chars = (0..text.len())
+            .map(|i| [i as f32 / n, (i + 1) as f32 / n])
+            .collect();
+        session
+            .set_ocr_layer(0, &ocr_layer("en", vec![placed.clone()]))
+            .unwrap();
+        session.rotate_pages(&[0], 1).unwrap();
+        let page = session.doc.keep_page(0).unwrap();
+        assert_eq!(page_text(&page), "PLACED90");
+        let chars = page.text().unwrap();
+        for (i, &[from, to]) in placed.chars.iter().enumerate() {
+            if text.as_bytes()[i] == b' ' {
+                continue;
+            }
+            // 显示坐标的 x 是用户空间的 y
+            let b = chars.loose_char_box(i).unwrap();
+            let (center, want) = ((b.bottom + b.top) * 0.5, 10.0 + (from + to) * 0.5 * 80.0);
+            assert!(
+                (center - want).abs() <= 0.15 * 20.0,
+                "第 {i} 个字：{center} 应在 {want}"
             );
         }
     }

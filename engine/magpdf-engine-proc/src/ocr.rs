@@ -1,11 +1,13 @@
 //! 扫描页识别。这里消费 PDFium 线程交出的位图，在后台加载模型和推理。
 
 use magpdf_ipc::messages::{
-    ErrorCode, OcrLanguage, OcrPageParams, OcrPageResult, OcrResultLine, RpcError,
+    ErrorCode, OcrBlock, OcrLanguage, OcrPageParams, OcrPageResult, OcrResultLine, OcrStamp,
+    OcrStampInk, OcrStampShape, OcrTable, OcrTableCell, RpcError,
 };
+use magpdf_scan::layout::{Block, PageLayout, StampInk, StampShape};
 use magpdf_scan::ocr::models::{Manifest, ModelSelection, find_models_dir};
 use magpdf_scan::ocr::{LINE_RECHECK_VERSION, Lang, OcrError, RecheckSummary};
-use magpdf_scan::{ImageView, OcrEngine};
+use magpdf_scan::{ImageView, OcrEngine, Quad};
 use pdfium_sys::Bitmap;
 
 use crate::ocr_cache::{self, Entry, OcrCache};
@@ -40,6 +42,8 @@ pub struct Recognizer {
 /// 一页认出来的东西（坐标是页面 pt）。
 struct Read {
     lines: Vec<OcrResultLine>,
+    blocks: Vec<OcrBlock>,
+    stamps: Vec<OcrStamp>,
     turn: Option<u16>,
     skew: Option<f32>,
     recheck: RecheckSummary,
@@ -118,44 +122,50 @@ impl Recognizer {
             );
             Some((cache, models, key))
         });
-        let result = |lines, turn, skew, cached| OcrPageResult {
+        let result = |read: Read, cached| OcrPageResult {
             doc_id: params.doc_id,
             page_id: params.page_id,
             version: u32::try_from(frame.version).unwrap_or(u32::MAX),
             language: params.language,
-            lines,
+            lines: read.lines,
+            blocks: read.blocks,
+            stamps: read.stamps,
             cached,
-            turn,
-            skew,
+            turn: read.turn,
+            skew: read.skew,
         };
         if let Some((cache, models, key)) = &keyed
             && let Some(entry) = cache.get(key, models, params.language)
         {
-            let lines = entry.lines_for(frame.width_pt, frame.height_pt);
-            return Ok(result(lines, entry.turn, entry.skew, true));
+            let entry = entry.fitted(frame.width_pt, frame.height_pt);
+            let read = Read {
+                lines: entry.lines,
+                blocks: entry.blocks,
+                stamps: entry.stamps,
+                turn: entry.turn,
+                skew: entry.skew,
+                recheck: RecheckSummary::default(),
+            };
+            return Ok(result(read, true));
         }
-        let Read {
-            lines,
-            turn,
-            skew,
-            recheck,
-        } = self.run(params.language, &frame)?;
+        let read = self.run(params.language, &frame)?;
         if let Some((cache, models, key)) = &keyed
-            && worth_caching(models, &recheck)
+            && worth_caching(models, &read.recheck)
         {
             let entry = Entry::new(
                 models,
                 params.language,
                 frame.width_pt,
                 frame.height_pt,
-                lines.clone(),
+                read.lines.clone(),
             )
-            .oriented(turn, skew);
+            .laid_out(read.blocks.clone(), read.stamps.clone())
+            .oriented(read.turn, read.skew);
             if let Err(error) = cache.put(key, &entry) {
                 tracing::warn!("识别结果没能写进缓存：{error}");
             }
         }
-        Ok(result(lines, turn, skew, false))
+        Ok(result(read, false))
     }
 
     fn run(&mut self, language: OcrLanguage, frame: &OcrBitmap) -> Result<Read, RpcError> {
@@ -171,17 +181,16 @@ impl Recognizer {
         let result = model.recognize(&input).map_err(recognition_error)?;
         let sx = frame.width_pt / result.width as f32;
         let sy = frame.height_pt / result.height as f32;
+        let place = |quad: Quad| on_page(quad, (sx, sy), (frame.width_pt, frame.height_pt));
+        let (blocks, stamps) = layout_of(result.layout, place);
         let lines = result
             .lines
             .into_iter()
             .map(|line| OcrResultLine {
+                quad: place(line.quad),
+                low_chars: low_chars(&line.char_confidences),
+                chars: line.chars,
                 text: line.text,
-                quad: line.quad.map(|p| {
-                    [
-                        (p.x * sx).clamp(0.0, frame.width_pt),
-                        (p.y * sy).clamp(0.0, frame.height_pt),
-                    ]
-                }),
                 confidence: line.confidence,
                 low_confidence: line.low_confidence,
             })
@@ -189,6 +198,8 @@ impl Recognizer {
         // 位图横竖按同一个比例画的，角度不用换算
         Ok(Read {
             lines,
+            blocks,
+            stamps,
             turn: result.turn,
             skew: result.skew,
             recheck: result.recheck,
@@ -223,6 +234,78 @@ impl Recognizer {
     }
 }
 
+/// 位图上的框换到页面上（pt），超出页面的收回来。
+fn on_page(quad: Quad, (sx, sy): (f32, f32), (width, height): (f32, f32)) -> [[f32; 2]; 4] {
+    quad.map(|p| [(p.x * sx).clamp(0.0, width), (p.y * sy).clamp(0.0, height)])
+}
+
+/// 概率比这低的字算把握不大，界面标出来让用户核对（和整行的 `low_confidence` 用同一个门槛）。
+const LOW_CHAR: f32 = 0.8;
+
+fn low_chars(confidences: &[f32]) -> Vec<u32> {
+    (0..)
+        .zip(confidences)
+        .filter(|&(_, &p)| p < LOW_CHAR)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 版面换成协议里的样子，`place` 把位图上的框换到页面上。
+fn layout_of(
+    layout: PageLayout,
+    place: impl Fn(Quad) -> [[f32; 2]; 4],
+) -> (Vec<OcrBlock>, Vec<OcrStamp>) {
+    // 一页的行数、格子数远不到 u32 的上限
+    let n = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+    let all = |values: Vec<usize>| values.into_iter().map(n).collect::<Vec<u32>>();
+    let blocks = layout
+        .blocks
+        .into_iter()
+        .map(|block| match block {
+            Block::Paragraph { lines, text } => OcrBlock::Paragraph {
+                lines: all(lines),
+                text,
+            },
+            Block::Table(table) => OcrBlock::Table(OcrTable {
+                quad: place(table.quad),
+                rows: n(table.rows),
+                columns: n(table.columns),
+                cells: table
+                    .cells
+                    .into_iter()
+                    .map(|cell| OcrTableCell {
+                        row: n(cell.row),
+                        column: n(cell.column),
+                        row_span: n(cell.row_span),
+                        column_span: n(cell.column_span),
+                        quad: place(cell.quad),
+                        lines: all(cell.lines),
+                        text: cell.text,
+                    })
+                    .collect(),
+            }),
+        })
+        .collect();
+    let stamps = layout
+        .stamps
+        .into_iter()
+        .map(|stamp| OcrStamp {
+            quad: place(stamp.quad),
+            shape: match stamp.shape {
+                StampShape::Round => OcrStampShape::Round,
+                StampShape::Oval => OcrStampShape::Oval,
+                StampShape::Rectangle => OcrStampShape::Rectangle,
+            },
+            ink: match stamp.ink {
+                StampInk::Red => OcrStampInk::Red,
+                StampInk::Blue => OcrStampInk::Blue,
+            },
+            lines: all(stamp.lines),
+        })
+        .collect();
+    (blocks, stamps)
+}
+
 fn unavailable(message: &str) -> RpcError {
     RpcError::new(ErrorCode::OcrUnavailable, message.to_owned())
 }
@@ -242,6 +325,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::path::{Path, PathBuf};
+
+    use magpdf_scan::Point;
+    use magpdf_scan::layout::{Cell, Stamp, Table};
 
     use super::*;
 
@@ -352,5 +438,90 @@ mod tests {
         for dir in [full, no_model, no_dict] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn only_characters_below_the_threshold_are_marked_uncertain() {
+        assert_eq!(low_chars(&[0.99, 0.5, 0.8, 0.79, 1.0, 0.0]), [1, 3, 5]);
+        assert!(low_chars(&[]).is_empty());
+    }
+
+    #[test]
+    fn layout_boxes_move_to_the_page_and_stay_inside_it() {
+        // 位图上左上角在 (x, y)、宽 40 高 10 的框
+        let quad = |x: f32, y: f32| {
+            [
+                Point { x, y },
+                Point { x: x + 40.0, y },
+                Point {
+                    x: x + 40.0,
+                    y: y + 10.0,
+                },
+                Point { x, y: y + 10.0 },
+            ]
+        };
+        // 位图 400×200，页面 200×100 pt
+        let place = |quad| on_page(quad, (0.5, 0.5), (200.0, 100.0));
+        let layout = PageLayout {
+            blocks: vec![
+                Block::Paragraph {
+                    lines: vec![0, 1],
+                    text: "接起来".to_owned(),
+                },
+                Block::Table(Table {
+                    quad: quad(-10.0, 20.0),
+                    rows: 2,
+                    columns: 3,
+                    cells: vec![Cell {
+                        row: 1,
+                        column: 2,
+                        row_span: 1,
+                        column_span: 1,
+                        quad: quad(380.0, 195.0),
+                        lines: vec![2],
+                        text: "格".to_owned(),
+                    }],
+                }),
+            ],
+            stamps: vec![Stamp {
+                quad: quad(100.0, 100.0),
+                shape: StampShape::Oval,
+                ink: StampInk::Blue,
+                lines: vec![3],
+            }],
+        };
+        let (blocks, stamps) = layout_of(layout, place);
+        assert_eq!(
+            blocks,
+            [
+                OcrBlock::Paragraph {
+                    lines: vec![0, 1],
+                    text: "接起来".to_owned(),
+                },
+                OcrBlock::Table(OcrTable {
+                    quad: [[0.0, 10.0], [15.0, 10.0], [15.0, 15.0], [0.0, 15.0]],
+                    rows: 2,
+                    columns: 3,
+                    cells: vec![OcrTableCell {
+                        row: 1,
+                        column: 2,
+                        row_span: 1,
+                        column_span: 1,
+                        quad: [[190.0, 97.5], [200.0, 97.5], [200.0, 100.0], [190.0, 100.0]],
+                        lines: vec![2],
+                        text: "格".to_owned(),
+                    }],
+                }),
+            ]
+        );
+        assert_eq!(
+            stamps,
+            [OcrStamp {
+                quad: [[50.0, 50.0], [70.0, 50.0], [70.0, 55.0], [50.0, 55.0]],
+                shape: OcrStampShape::Oval,
+                ink: OcrStampInk::Blue,
+                lines: vec![3],
+            }]
+        );
     }
 }

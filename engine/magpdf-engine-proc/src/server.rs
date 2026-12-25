@@ -1909,6 +1909,7 @@ fn ocr_layer(language: messages::OcrLanguage, lines: Vec<messages::OcrLayerLine>
             .map(|line| OcrLayerLine {
                 text: line.text,
                 quad: line.quad.map(|[x, y]| (x, y)),
+                chars: line.chars.unwrap_or_default(),
             })
             .collect(),
     }

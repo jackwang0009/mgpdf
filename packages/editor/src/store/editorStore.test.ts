@@ -164,6 +164,8 @@ describe('编辑器状态：识别文字', () => {
       ] as const,
       confidence: 0.9,
       lowConfidence: false,
+      chars: [],
+      lowChars: [],
     },
   ];
 
@@ -174,6 +176,8 @@ describe('编辑器状态：识别文字', () => {
       status: 'done',
       language: 'mixed',
       lines,
+      blocks: [{ kind: 'paragraph', lines: [0], text: 'B/L NO. 123' }],
+      stamps: [],
       elapsedMs: 900,
       stale: false,
     });
@@ -193,11 +197,9 @@ describe('编辑器状态：识别文字', () => {
 
   it('查找高亮：设上、换掉、清掉', () => {
     const { store } = setup();
-    store.getState().setOcrHighlight('doc', { query: 'no', focus: { page: 0, line: 0 } });
-    expect(store.getState().documents['doc']!.ocrHighlight).toEqual({
-      query: 'no',
-      focus: { page: 0, line: 0 },
-    });
+    const highlight = { query: 'no', focus: { kind: 'match', page: 0, nth: 0 } } as const;
+    store.getState().setOcrHighlight('doc', highlight);
+    expect(store.getState().documents['doc']!.ocrHighlight).toEqual(highlight);
     store.getState().setOcrHighlight('doc', null);
     expect(store.getState().documents['doc']!.ocrHighlight).toBeUndefined();
   });
@@ -229,7 +231,9 @@ describe('编辑器状态：页面的先后变了', () => {
     store.getState().setSelection('doc', [a, c]);
     store.getState().setOcrPage('doc', 2, { status: 'failed', language: 'mixed', message: 'x' });
     store.getState().setOcrScanPages('doc', [0, 2], true);
-    store.getState().setOcrHighlight('doc', { query: 'no', focus: { page: 2, line: 1 } });
+    store
+      .getState()
+      .setOcrHighlight('doc', { query: 'no', focus: { kind: 'line', page: 2, line: 1 } });
     store.getState().setPageSelection('doc', [0, 2]);
     store.getState().setCurrentPage('doc', 2);
 
@@ -250,7 +254,7 @@ describe('编辑器状态：页面的先后变了', () => {
     expect(state().hiddenKept).toEqual([`${b}*`]);
     expect(Object.keys(state().ocr ?? {})).toEqual(['1']);
     expect(state().ocrAuto?.scanPages).toEqual([1]);
-    expect(state().ocrHighlight?.focus).toEqual({ page: 1, line: 1 });
+    expect(state().ocrHighlight?.focus).toEqual({ kind: 'line', page: 1, line: 1 });
     expect(state().pageSelection).toEqual([1]);
     expect(state().currentPage).toBe(1);
 

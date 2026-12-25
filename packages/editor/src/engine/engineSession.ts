@@ -84,7 +84,6 @@ import type {
   OcrApplyLayerParams,
   OcrApplyLayersParams,
   OcrClearCacheResult,
-  OcrLayerLine,
   OcrPageKindsParams,
   OcrPageKindsResult,
   OcrPageParams,
@@ -192,8 +191,8 @@ import {
   userBoxToPageRect,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
-import { nextAutoOcrPage } from '../document/ocr';
-import type { OcrLanguage, OcrLine, OcrPageState } from '../document/ocr';
+import { nextAutoOcrPage, ocrContent, ocrLayerLines } from '../document/ocr';
+import type { OcrLanguage, OcrPageDone, OcrPageState } from '../document/ocr';
 import type { ZOrderTarget } from '../document/zOrder';
 import type {
   DocumentSnapshot,
@@ -668,7 +667,7 @@ interface EngineDocument {
 }
 
 /** 识别完了、之后没改过的结果 */
-type FreshOcr = Extract<OcrPageState, { status: 'done' }>;
+type FreshOcr = OcrPageDone;
 
 /** 转正、纠偏要做的一页：照这次识别的结果转这么多度（正的顺时针；纠偏时没歪是 0） */
 interface TiltTarget {
@@ -1235,13 +1234,14 @@ export class EngineSession implements EditorHost {
     try {
       await this.command(document, METHOD.OCR_APPLY_LAYERS, (docId, baseVersion) => {
         for (const { page } of pending) page.ocrLayerVersion = baseVersion + 1;
+        const lines = ocrLayerLines(pending.map(({ result }) => result));
         const params: OcrApplyLayersParams = {
           docId,
           baseVersion,
-          pages: pending.map(({ page, result }) => ({
+          pages: pending.map(({ page, result }, i) => ({
             pageId: page.pageId,
             language: result.language,
-            lines: layerLines(result.lines),
+            lines: lines[i]!,
           })),
         };
         return params;
@@ -1363,17 +1363,7 @@ export class EngineSession implements EditorHost {
       this.store.getState().setOcrPage(documentId, index, {
         status: 'done',
         language,
-        lines: result.lines.map((line): OcrLine => ({
-          text: line.text,
-          quad: [
-            { x: line.quad[0][0], y: line.quad[0][1] },
-            { x: line.quad[1][0], y: line.quad[1][1] },
-            { x: line.quad[2][0], y: line.quad[2][1] },
-            { x: line.quad[3][0], y: line.quad[3][1] },
-          ],
-          confidence: line.confidence,
-          lowConfidence: line.lowConfidence,
-        })),
+        ...ocrContent(result),
         elapsedMs: Math.round(performance.now() - started),
         cached: result.cached,
         stale: revision() !== before,
@@ -2655,7 +2645,7 @@ export class EngineSession implements EditorHost {
                 baseVersion,
                 pageId: page.pageId,
                 language: state.language,
-                lines: layerLines(state.lines),
+                lines: ocrLayerLines([state])[0]!,
               };
               return params;
             });
@@ -5992,19 +5982,6 @@ function hexToColor(hex: string): Color | null {
     space: 'rgb',
     components: match.slice(1, 4).map((part) => parseInt(part, 16) / 255),
   };
-}
-
-/** 识别出的行换成写文字层用的样子（四点框原样，页面坐标）。 */
-function layerLines(lines: readonly OcrLine[]): OcrLayerLine[] {
-  return lines.map(({ text, quad: [a, b, c, d] }) => ({
-    text,
-    quad: [
-      [a.x, a.y],
-      [b.x, b.y],
-      [c.x, c.y],
-      [d.x, d.y],
-    ],
-  }));
 }
 
 /** Windows 的路径不分大小写，斜杠方向也可能不同。 */

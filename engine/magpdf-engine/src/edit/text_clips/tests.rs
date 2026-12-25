@@ -533,6 +533,7 @@ fn commands_that_keep_the_clip_still_work() {
             lines: vec![OcrLayerLine {
                 text: "word".to_owned(),
                 quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 30.0), (10.0, 30.0)],
+                chars: Vec::new(),
             }],
         };
         session.set_ocr_layer(0, &layer).unwrap();

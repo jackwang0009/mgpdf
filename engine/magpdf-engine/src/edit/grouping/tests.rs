@@ -1944,11 +1944,18 @@ fn regroup_leaves_the_backdrop_and_recognized_text_alone() {
         let line = crate::ocr_layer::OcrLayerLine {
             text: "abc".to_owned(),
             quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 22.0), (10.0, 22.0)],
+            chars: Vec::new(),
+        };
+        // 带每个字位置的行
+        let placed = crate::ocr_layer::OcrLayerLine {
+            text: "AB".to_owned(),
+            quad: [(10.0, 30.0), (60.0, 30.0), (60.0, 42.0), (10.0, 42.0)],
+            chars: vec![[0.0, 0.2], [0.8, 1.0]],
         };
         let layer = crate::ocr_layer::OcrLayer {
             engine: "PP-OCRv5_mobile".to_owned(),
             lang: "en".to_owned(),
-            lines: vec![line],
+            lines: vec![line, placed],
         };
         let (layer, _) = session.set_ocr_layer(0, &layer).unwrap();
         assert_eq!(

@@ -162,7 +162,8 @@ describe('菜单栏开着时按 Esc', () => {
       expect(openPopups(), title).toBe(0);
       expect(doc().selection, title).toEqual(['p0-1', 'p0-2']);
     }
-  });
+    // 八个菜单挨个开一遍，空闲时也要三秒多，机器忙时超过默认的 5 秒
+  }, 30_000);
 
   it('进到编组里时开菜单按 Esc：不退出编组', async () => {
     const { doc, select } = await mount();

@@ -1,14 +1,13 @@
 /**
  * 识别文字（方案 6.2）：「文字 → 识别当前页文字」打开识别面板并识别第 1 页；再识别一次取自识别缓存，
- * 「清空识别缓存」删掉它；面板列出识别出的行；
- * Ctrl+F 把光标放进查找框，命中的行记成查找高亮；「复制本页文字」把整页文字写进剪贴板；
+ * 「清空识别缓存」删掉它；面板按版面列出识别出的行；
+ * Ctrl+F 把光标放进查找框，命中的字记成查找高亮；「复制本页文字」把整页文字写进剪贴板（换成页面里的假剪贴板）；
  * 「写入文字层」把识别结果写成看不见的文字层，Ctrl+S 存回文件，文件里有带 `/Role (OCRText)` 的文字层。
  * 后台自动识别（方案 6.2 第 5 步）：把第 1 页放大截图，做成一份两页的“扫描件”再打开，不用点，两页都识别出来，
  * 文档也不算已修改；Ctrl+S 时两页的文字层自动写进文件。
  * 要先有本机的 OCR 模型（`models/fetch-models.ps1`）。
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -16,6 +15,7 @@ import { inflateSync } from 'node:zlib';
 import {
   cleanUp,
   connect,
+  fakeClipboard,
   isRunning,
   launchApp,
   pageRectOnScreen,
@@ -140,6 +140,17 @@ async function capturePage(page) {
   return { jpeg, widthPt: clip.width / scale, heightPt: clip.height / scale };
 }
 
+/** 假剪贴板里的纯文字。 */
+function clipboardText(page) {
+  return page.evaluate(async () => {
+    const [item] = await navigator.clipboard.read();
+    return item ? (await item.getType('text/plain')).text() : '';
+  });
+}
+
+/** 去掉空白：一段里几行接起来时补不补空格、表格的格子之间是制表符，都不算差别。 */
+const squeezed = (text) => text.replace(/\s/g, '');
+
 /** 活动文档第 `index` 页的识别状态。 */
 function ocrPage(page, index) {
   return page.evaluate((at) => {
@@ -156,6 +167,7 @@ try {
   browser = connection.browser;
   const { page } = connection;
   await tilesSettled(page, 1);
+  await fakeClipboard(page);
 
   await page.getByRole('button', { name: '文字', exact: true }).click();
   await page.getByRole('menuitem', { name: '识别当前页文字' }).click();
@@ -234,8 +246,11 @@ try {
     return state.documents[state.activeDocumentId].ocrHighlight;
   });
   assert.equal(highlight?.query, 'lading');
-  assert.ok(highlight.focus, '有命中就要有当前那一处');
-  assert.match(texts[highlight.focus.line], /lading/i);
+  assert.equal(highlight.focus?.kind, 'match', '有命中就要有当前那一处');
+  assert.match(
+    await panel.locator('.mg-ocr-line.mg-on .mg-ocr-line-label').first().textContent(),
+    /lading/i,
+  );
   assert.match(await panel.locator('.mg-ocr-find-count').textContent(), /^1\/\d+$/);
   await page.keyboard.press('Escape');
   assert.equal(
@@ -247,25 +262,20 @@ try {
     'Esc 清空查找框，高亮也去掉',
   );
 
-  // 复制本页文字：写进系统剪贴板，状态栏说复制了几行
+  // 复制本页文字：照版面的先后，每一行恰好一次，状态栏说复制了本页
   await panel.getByRole('button', { name: '复制本页文字', exact: true }).click();
   const message = await waitFor(
     '状态栏说复制的结果',
     () => page.evaluate(() => window.__magpdf.store.getState().statusMessage?.text ?? null),
     5_000,
   );
-  assert.equal(message, `已复制 ${texts.length} 行文字`);
-  // PowerShell 默认按控制台代码页（中文系统是 GBK）输出，读中文要先换成 UTF-8
-  const clipboard = execFileSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-Command',
-      '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw',
-    ],
-    { encoding: 'utf8' },
-  );
-  assert.equal(clipboard.replace(/\r\n/g, '\n').trimEnd(), texts.join('\n'));
+  assert.equal(message, '已复制本页文字');
+  const listed = await panel.locator('.mg-ocr-line-label').allTextContents();
+  assert.equal(listed.length, texts.length);
+  assert.equal(squeezed(await clipboardText(page)), squeezed(listed.join('')));
+  for (const text of texts) {
+    assert.ok(squeezed(listed.join('\n')).includes(squeezed(text)), `面板里少了：${text}`);
+  }
 
   // 写入文字层：一步修改，文档变成已修改；这一页多了一个看不见的文字层对象，识别结果不算过时
   await panel.getByRole('button', { name: '写入文字层', exact: true }).click();

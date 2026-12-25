@@ -8,6 +8,7 @@ import type { DocPermissions } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../../document/components';
 import type { DocumentEditor } from '../../document/documentEditor';
+import { box, ocrDone, ocrLine } from '../../document/ocrFixtures';
 import type { PageObject } from '../../document/types';
 import { t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
@@ -261,8 +262,12 @@ describe('不许修改、不许复制时的面板和对话框', () => {
             ],
             confidence: 0.95,
             lowConfidence: false,
+            chars: [],
+            lowChars: [],
           },
         ],
+        blocks: [{ kind: 'paragraph', lines: [0], text: 'SHIPPER' }],
+        stamps: [],
         elapsedMs: 1,
         stale: false,
       }),
@@ -282,6 +287,63 @@ describe('不许修改、不许复制时的面板和对话框', () => {
     expect(writeText).not.toHaveBeenCalled();
     await unlock();
     expect(writeText).toHaveBeenCalledWith('SHIPPER');
+  });
+
+  it('识别面板：复制整段、复制表格、提取印章也先要权限密码', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    open(NO_COPY);
+    const lines = [ocrLine('托运人应当如实'), ocrLine('申报。'), ocrLine('品名')];
+    const stamp = { quad: box(100, 100, 80, 80), shape: 'round', ink: 'red', lines: [] } as const;
+    const table = {
+      kind: 'table',
+      quad: box(10, 40, 100, 20),
+      rows: 1,
+      columns: 1,
+      cells: [
+        {
+          row: 0,
+          column: 0,
+          rowSpan: 1,
+          columnSpan: 1,
+          quad: box(10, 40, 100, 20),
+          lines: [2],
+          text: '品名',
+        },
+      ],
+    } as const;
+    const paragraph = { kind: 'paragraph', lines: [0, 1], text: '托运人应当如实申报。' } as const;
+    act(() =>
+      editorStore
+        .getState()
+        .setOcrPage(DOC, 0, ocrDone(lines, { blocks: [paragraph, table], stamps: [stamp] })),
+    );
+    const view = await render(
+      <RecognitionPanel />,
+      host({
+        stampLibrary: library(() => Promise.reject(new Error('不该读'))),
+        renderRegion: () => new Promise(() => {}),
+        pageThumbnail: () => new Promise(() => {}),
+      }),
+    );
+    const button = (name: string) =>
+      [...view.querySelectorAll('button')].find((b) => b.textContent === name)!;
+    for (const [name, text] of [
+      [t.ocr.copyParagraph, '托运人应当如实申报。'],
+      [t.ocr.copyTable, '品名'],
+    ] as const) {
+      await act(async () => editorStore.getState().setProtection(DOC, { permissions: NO_COPY }));
+      await click(button(name));
+      expect(request()?.need, name).toBe('copy');
+      await unlock();
+      expect(writeText).toHaveBeenLastCalledWith(text);
+    }
+    await act(async () => editorStore.getState().setProtection(DOC, { permissions: NO_COPY }));
+    await click(button(t.ocr.extract));
+    expect(request()?.need).toBe('copy');
+    expect(document.querySelector('.mg-stamp-library')).toBeNull();
+    await unlock();
+    expect(document.querySelector('.mg-stamp-library')).not.toBeNull();
   });
 
   it('属性、字符、段落、填写、颜色面板：只读，写“作者不允许修改这份文档”', async () => {

@@ -59,6 +59,33 @@ export function isUsableBox(box: NormalBox): boolean {
   return box.width >= BOX_MIN && box.height >= BOX_MIN;
 }
 
+/** 认出来的印章的框，四边各多留这么多（按长边的比例）：「提取印章」要框比章大一点。 */
+const STAMP_MARGIN = 0.08;
+
+/**
+ * 从识别面板提取认出来的印章时先放好的框：包住 `points`（页面坐标，pt），四边各放宽一点，换成页面的比例。
+ * 出了页面的部分去掉，太小的放大到 {@link BOX_MIN}。
+ */
+export function boxAround(
+  points: readonly Point[],
+  pageWidth: number,
+  pageHeight: number,
+): NormalBox {
+  const xs = points.map((p) => p.x);
+  const ys = points.map((p) => p.y);
+  const [left, top] = [Math.min(...xs), Math.min(...ys)];
+  const [right, bottom] = [Math.max(...xs), Math.max(...ys)];
+  const margin = Math.max(right - left, bottom - top) * STAMP_MARGIN;
+  const box = boxFromPoints(
+    { x: (left - margin) / pageWidth, y: (top - margin) / pageHeight },
+    { x: (right + margin) / pageWidth, y: (bottom + margin) / pageHeight },
+  );
+  if (isUsableBox(box)) return box;
+  const width = Math.max(box.width, BOX_MIN);
+  const height = Math.max(box.height, BOX_MIN);
+  return { x: Math.min(box.x, 1 - width), y: Math.min(box.y, 1 - height), width, height };
+}
+
 /** 平移；大小不变，推到图边就停。 */
 export function moveBox(box: NormalBox, dx: number, dy: number): NormalBox {
   return {

@@ -1,5 +1,6 @@
 //! 扫描页放倒（四个方向，带不带页面 `/Rotate`）、歪：认出来的 `turn`、`skew` 对；识别结果写成文字层、存盘重开，
-//! 用 PDFium 的文字页查每个字的位置、方向和先后，和扫描图上的字对得上。用真模型和真 PDFium，本机没有模型时跳过。
+//! 用 PDFium 的文字页查每个字的位置、方向和先后，和扫描图上的字对得上（按识别给的每个字的位置写，左右差不到
+//! 半个字号），取出来的字和认出来的一字不差。用真模型和真 PDFium，本机没有模型时跳过。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -107,8 +108,17 @@ fn engine() -> Option<OcrEngine> {
     Some(OcrEngine::new(config).expect("加载模型"))
 }
 
-/// 摆正的那一页画成的位图，和每一行字的包围盒。
-fn upright(lib: &Library) -> (Bitmap, Vec<Rect>) {
+/// 摆正的页：画成的位图、每一行字的包围盒、每一行里每个字（不算空格）和它字框中心的横坐标。
+struct Upright {
+    image: Bitmap,
+    bounds: Vec<Rect>,
+    letters: Vec<Vec<(char, f32)>>,
+}
+
+/// 两个字母中心左右差得超过这么多（pt，14 pt 的字）就算没放对。
+const PLACED_WITHIN: f32 = 5.0;
+
+fn upright(lib: &Library) -> Upright {
     let (w, h) = SIZE;
     let document = Document::create(lib).unwrap();
     let page = document.add_blank_page(0, w, h).unwrap();
@@ -123,10 +133,29 @@ fn upright(lib: &Library) -> (Bitmap, Vec<Rect>) {
     }
     page.generate_content().unwrap();
     let pixels = |side: f32| (side * SCALE).round() as u32;
-    let bitmap = page
+    let image = page
         .render_to_size(pixels(w), pixels(h), RenderFlags::NONE, PAPER)
         .unwrap();
-    (bitmap, bounds)
+    let text = page.text().unwrap();
+    let mut letters = vec![Vec::new(); bounds.len()];
+    for index in 0..text.char_count() {
+        let c = char::from_u32(text.unicode(index).unwrap()).unwrap();
+        if c.is_whitespace() {
+            continue;
+        }
+        let b = text.loose_char_box(index).unwrap();
+        let y = (b.bottom + b.top) / 2.0;
+        let line = bounds
+            .iter()
+            .position(|r| (r.bottom - 5.0..r.top + 5.0).contains(&y))
+            .unwrap();
+        letters[line].push((c, (b.left + b.right) / 2.0));
+    }
+    Upright {
+        image,
+        bounds,
+        letters,
+    }
 }
 
 /// 按 `case` 做一份扫描件：一张整页的图。
@@ -195,8 +224,43 @@ fn similarity(found: &str, expected: &str) -> f32 {
     row[b.len()] as f32 / b.len() as f32
 }
 
-/// 存下来的文件里每个字的中心、方向，换回摆正的页上查：落在哪一行的框里，方向朝右，读的先后从左到右。
-fn check_text_layer(lib: &Library, saved: &[u8], case: &Case, bounds: &[Rect]) -> Vec<String> {
+/// 最长公共子序列对上的两边下标。
+fn aligned(a: &[char], b: &[char]) -> Vec<(usize, usize)> {
+    let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            table[i][j] = if a[i] == b[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut pairs = Vec::new();
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            pairs.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// 存下来的文件里每个字的中心、方向，换回摆正的页上查：落在哪一行的框里，方向朝右，读的先后从左到右，和扫描图上
+/// 那个字左右对得上。对上的字左右差多少记进 `offsets`。
+fn check_text_layer(
+    lib: &Library,
+    saved: &[u8],
+    case: &Case,
+    upright_page: &Upright,
+    offsets: &mut Vec<f32>,
+) -> Vec<String> {
+    let bounds = &upright_page.bounds;
     let document = Document::load_bytes(lib, saved.to_vec(), None).unwrap();
     let page = document.page(0).unwrap();
     let text = page.text().unwrap();
@@ -207,6 +271,7 @@ fn check_text_layer(lib: &Library, saved: &[u8], case: &Case, bounds: &[Rect]) -
         (u * w, v * h)
     };
     let mut found = vec![(String::new(), f32::MIN); bounds.len()];
+    let mut placed: Vec<Vec<(char, f32)>> = vec![Vec::new(); bounds.len()];
     let mut problems = Vec::new();
     for index in 0..text.char_count() {
         let c = char::from_u32(text.unicode(index).unwrap()).unwrap_or('?');
@@ -233,6 +298,24 @@ fn check_text_layer(lib: &Library, saved: &[u8], case: &Case, bounds: &[Rect]) -
         }
         found[line].0.push(c);
         found[line].1 = x;
+        // 中心按字框（含进距）算，和摆正的页上一样
+        let b = text.loose_char_box(index).unwrap();
+        let (x, _) = upright((b.left + b.right) / 2.0, (b.bottom + b.top) / 2.0);
+        placed[line].push((c, x));
+    }
+    for (line, (read, expected)) in placed.iter().zip(&upright_page.letters).enumerate() {
+        let letters = |v: &[(char, f32)]| v.iter().map(|&(c, _)| c).collect::<Vec<_>>();
+        for (i, j) in aligned(&letters(read), &letters(expected)) {
+            let offset = (read[i].1 - expected[j].1).abs();
+            offsets.push(offset);
+            if offset > PLACED_WITHIN {
+                problems.push(format!(
+                    "第 {} 行：字 {:?} 左右差 {offset:.1} pt",
+                    line + 1,
+                    read[i].0
+                ));
+            }
+        }
     }
     for (line, ((read, _), (expected, _))) in found.iter().zip(LINES).enumerate() {
         let same = similarity(read, expected);
@@ -256,19 +339,18 @@ fn turned_and_skewed_scans_are_recognized_and_get_a_matching_text_layer() {
         return;
     };
     let lib = Library::init().unwrap();
-    let (image, bounds) = upright(&lib);
-    let mut failures = text_layers_match(&lib, &mut engine, &image, &bounds);
-    failures.extend(deskewing_leaves_scans_straight(&lib, &mut engine, &image));
+    let page = upright(&lib);
+    let mut failures = text_layers_match(&lib, &mut engine, &page);
+    failures.extend(deskewing_leaves_scans_straight(
+        &lib,
+        &mut engine,
+        &page.image,
+    ));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// 四个方向、页面 `/Rotate`、歪的：认出来的方向、倾斜对，写出来的文字层和图上的字对得上。返回不对的地方。
-fn text_layers_match(
-    lib: &Library,
-    engine: &mut OcrEngine,
-    image: &Bitmap,
-    bounds: &[Rect],
-) -> Vec<String> {
+fn text_layers_match(lib: &Library, engine: &mut OcrEngine, page: &Upright) -> Vec<String> {
     let cases = [
         // 四个方向
         Case::new(0, 0, 0.0),
@@ -285,6 +367,7 @@ fn text_layers_match(
         Case::new(2, 0, -3.0),
     ];
     let mut failures = Vec::new();
+    let mut offsets = Vec::new();
     for case in &cases {
         let name = format!(
             "字转 {}°、/Rotate {}、歪 {}°",
@@ -292,7 +375,7 @@ fn text_layers_match(
             case.rotate * 90,
             case.skew
         );
-        let bytes = scan(lib, image, case);
+        let bytes = scan(lib, &page.image, case);
         let document = Document::load_bytes(lib, bytes, None).unwrap();
         let mut session = Session::from_document(lib, document);
         let (result, (width, height)) = recognize(&mut session, engine);
@@ -331,14 +414,21 @@ fn text_layers_match(
         }
         let sx = width / result.width as f32;
         let sy = height / result.height as f32;
-        let lines = result
+        let lines: Vec<OcrLayerLine> = result
             .lines
             .into_iter()
             .map(|line| OcrLayerLine {
                 text: line.text,
                 quad: line.quad.map(|p| (p.x * sx, p.y * sy)),
+                chars: line.chars,
             })
             .collect();
+        for line in &lines {
+            if line.chars.len() != line.text.chars().count() {
+                failures.push(format!("{name}：{:?} 没有每个字的位置", line.text));
+            }
+        }
+        let texts: Vec<String> = lines.iter().map(|l| l.text.trim().to_owned()).collect();
         let layer = OcrLayer {
             engine: "test".to_owned(),
             lang: "ch".to_owned(),
@@ -346,9 +436,29 @@ fn text_layers_match(
         };
         session.set_ocr_layer(0, &layer).unwrap();
         let saved = session.save_full().unwrap();
-        for problem in check_text_layer(lib, &saved.bytes, case, bounds) {
+        // 认出来的每一行都能原样搜到：没多出、没少掉空格
+        {
+            let document = Document::load_bytes(lib, saved.bytes.to_vec(), None).unwrap();
+            let page = document.page(0).unwrap();
+            let text = page.text().unwrap();
+            for line in texts.iter().filter(|t| !t.is_empty()) {
+                if text.find_all(line, true).is_empty() {
+                    failures.push(format!("{name}：文字层里搜不到 {line:?}"));
+                }
+            }
+        }
+        for problem in check_text_layer(lib, &saved.bytes, case, page, &mut offsets) {
             failures.push(format!("{name}：{problem}"));
         }
+    }
+    offsets.sort_by(f32::total_cmp);
+    if let Some(&max) = offsets.last() {
+        eprintln!(
+            "字的位置对扫描图左右差（pt，14 pt 的字，{} 个字）：中位 {:.2}、P95 {:.2}、最大 {max:.2}",
+            offsets.len(),
+            offsets[offsets.len() / 2],
+            offsets[offsets.len() * 95 / 100],
+        );
     }
     failures
 }

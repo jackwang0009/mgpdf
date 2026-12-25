@@ -227,7 +227,7 @@ impl FontFace {
     }
 
     /// 字形的横向进距，字体单位。
-    fn advance_units(&self, gid: u16) -> u16 {
+    pub(crate) fn advance_units(&self, gid: u16) -> u16 {
         let advance = self
             .font_ref()
             .ok()

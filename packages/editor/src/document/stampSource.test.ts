@@ -6,6 +6,7 @@ import { jpegHeader, pngHeader } from './stampExtractFixtures';
 import {
   BOX_MIN,
   MAX_SOURCE_PIXELS,
+  boxAround,
   boxFromPoints,
   boxPageRect,
   boxPixelRect,
@@ -49,6 +50,36 @@ describe('框：画、挪、拉', () => {
       width: 0.5,
       height: 0.5,
     });
+  });
+
+  it('包住认出来的印章：四边各放宽长边的 8%，出了页面的切掉，太小的放大', () => {
+    const around = (x: number, y: number, width: number, height: number) =>
+      boxAround(
+        [
+          { x, y },
+          { x: x + width, y },
+          { x: x + width, y: y + height },
+          { x, y: y + height },
+        ],
+        600,
+        800,
+      );
+    expect(around(300, 400, 100, 50)).toEqual({
+      x: expect.closeTo(292 / 600, 9),
+      y: expect.closeTo(392 / 800, 9),
+      width: expect.closeTo(116 / 600, 9),
+      height: expect.closeTo(66 / 800, 9),
+    });
+    expect(around(0, 0, 100, 100)).toEqual({
+      x: 0,
+      y: 0,
+      width: expect.closeTo(108 / 600, 9),
+      height: expect.closeTo(108 / 800, 9),
+    });
+    const tiny = around(599, 799, 1, 1);
+    expect(isUsableBox(tiny)).toBe(true);
+    expect(tiny.x + tiny.width).toBeLessThanOrEqual(1);
+    expect(tiny.y + tiny.height).toBeLessThanOrEqual(1);
   });
 
   it('够不够大：每个方向都不小于最小值', () => {

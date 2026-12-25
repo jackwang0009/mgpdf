@@ -370,6 +370,7 @@ fn locked_objects_can_be_marked_but_backdrop_and_ocr_text_cannot() {
         let line = crate::ocr_layer::OcrLayerLine {
             text: "abc".to_owned(),
             quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 30.0), (10.0, 30.0)],
+            chars: Vec::new(),
         };
         let layer = crate::ocr_layer::OcrLayer {
             engine: "test".to_owned(),

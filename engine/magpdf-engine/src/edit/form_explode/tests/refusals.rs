@@ -585,10 +585,19 @@ fn components_and_the_ocr_layer_are_refused() {
         let layer = OcrLayer {
             engine: "PP-OCRv5_mobile".to_owned(),
             lang: "en".to_owned(),
-            lines: vec![OcrLayerLine {
-                text: "INVOICE 20261209".to_owned(),
-                quad: [(20.0, 10.0), (180.0, 10.0), (180.0, 30.0), (20.0, 30.0)],
-            }],
+            lines: vec![
+                OcrLayerLine {
+                    text: "INVOICE 20261209".to_owned(),
+                    quad: [(20.0, 10.0), (180.0, 10.0), (180.0, 30.0), (20.0, 30.0)],
+                    chars: Vec::new(),
+                },
+                // 带每个字位置的行
+                OcrLayerLine {
+                    text: "AB".to_owned(),
+                    quad: [(20.0, 40.0), (80.0, 40.0), (80.0, 52.0), (20.0, 52.0)],
+                    chars: vec![[0.0, 0.2], [0.8, 1.0]],
+                },
+            ],
         };
         let (ocr, _) = session.set_ocr_layer(0, &layer).unwrap();
         let message = not_explodable(session, ocr, "OCR 文字层");

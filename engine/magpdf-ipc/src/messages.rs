@@ -926,6 +926,89 @@ pub struct OcrResultLine {
     pub quad: [[f32; 2]; 4],
     pub confidence: f32,
     pub low_confidence: bool,
+    /// 每个字沿着这一行从哪到哪：0 是行首那条边（第一点到第四点），1 是行尾那条边。和 `text` 的字符（Unicode
+    /// 码位，空格也算）一一对应，从小到大、不重叠。定不出位置时是空的，按整行处理。
+    pub chars: Vec<[f32; 2]>,
+    /// 把握不大的字在 `text` 里是第几个（码位，从 0 起），从小到大。
+    pub low_chars: Vec<u32>,
+}
+
+/// 扫描页版面上的一块（方案 6.2 第 3 步），按读的先后排。`lines` 都是行在 [`OcrPageResult::lines`] 里的下标。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum OcrBlock {
+    /// 一段文字：一行，或者接着读的几行。
+    Paragraph {
+        lines: Vec<u32>,
+        /// 各行接成一段的文字：汉字之间直接相连，西文单词之间补一个空格。
+        text: String,
+    },
+    /// 画了表格线的表格。
+    Table(OcrTable),
+}
+
+/// 一张表格。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrTable {
+    /// 外框，坐标和点的顺序同 [`OcrResultLine::quad`]。
+    pub quad: [[f32; 2]; 4],
+    pub rows: u32,
+    pub columns: u32,
+    /// 按行、再按列排；合并的格子只出现一次，占的位置不重叠，合起来正好铺满 `rows` × `columns`。
+    pub cells: Vec<OcrTableCell>,
+}
+
+/// 表格里的一格。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrTableCell {
+    /// 左上角在第几行、第几列，从 0 起。
+    pub row: u32,
+    pub column: u32,
+    /// 占几行、几列，至少是 1。
+    pub row_span: u32,
+    pub column_span: u32,
+    pub quad: [[f32; 2]; 4],
+    /// 这一格里的行，按读的先后；空格子是空的。
+    pub lines: Vec<u32>,
+    /// 这一格的文字，几段之间换行（`\n`）。
+    pub text: String,
+}
+
+/// 印章的形状。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum OcrStampShape {
+    Round,
+    Oval,
+    Rectangle,
+}
+
+/// 印泥的颜色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum OcrStampInk {
+    Red,
+    Blue,
+}
+
+/// 扫描页上盖着的一个印章。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrStamp {
+    /// 包住印章的框，坐标和点的顺序同 [`OcrResultLine::quad`]。
+    pub quad: [[f32; 2]; 4],
+    pub shape: OcrStampShape,
+    pub ink: OcrStampInk,
+    /// 印章里的字（用印泥盖上去的行），不在任何一个 [`OcrBlock`] 里。被印章压住的正文不算。
+    pub lines: Vec<u32>,
 }
 
 /// 识别时的文档版本，用于识别过程中页面变化后的校验。
@@ -938,6 +1021,10 @@ pub struct OcrPageResult {
     pub version: u32,
     pub language: OcrLanguage,
     pub lines: Vec<OcrResultLine>,
+    /// 版面：段落和表格，按读的先后。`lines` 里的每一行恰好在一个段落、一个格子或者一个印章里。
+    pub blocks: Vec<OcrBlock>,
+    /// 页面上的印章，从上到下。
+    pub stamps: Vec<OcrStamp>,
     /// 结果取自识别缓存（这一页的图像以前用同样的模型识别过），没有重新识别。
     pub cached: bool,
     /// 这一页看起来放倒了：照现在显示的样子再顺时针转这么多度（90、180、270）就正了。正着的、定不下来的没有。
@@ -967,6 +1054,11 @@ pub struct OcrClearCacheResult {
 pub struct OcrLayerLine {
     pub text: String,
     pub quad: [[f32; 2]; 4],
+    /// 每个字沿着这一行从哪到哪（同 [`OcrResultLine::chars`]）：给了就把看不见的字放在图上那个字的位置，不给就按
+    /// 整行拉伸。个数和 `text` 的字符数对不上、数不合法时按没给处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub chars: Option<Vec<[f32; 2]>>,
 }
 
 /// 把识别结果写成一页的 OCR 文字层（方案 6.2 第 4 步）。是一步可以撤销的修改，应答 [`EditResult`]。

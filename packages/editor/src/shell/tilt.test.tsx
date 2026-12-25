@@ -128,6 +128,8 @@ function recognized(
         status: 'done',
         language: 'mixed',
         lines: [],
+        blocks: [],
+        stamps: [],
         elapsedMs: 10,
         stale: false,
         ...result,

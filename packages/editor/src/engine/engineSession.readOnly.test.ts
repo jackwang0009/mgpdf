@@ -213,8 +213,12 @@ describe('EngineSession：连添加都不行的页', () => {
               ],
               confidence: 0.97,
               lowConfidence: false,
+              chars: [],
+              lowChars: [],
             },
           ],
+          blocks: [{ kind: 'paragraph', lines: [0], text: 'B/L NO. MAG123' }],
+          stamps: [],
           cached: false,
         };
       }

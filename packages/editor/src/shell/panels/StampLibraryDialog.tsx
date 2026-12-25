@@ -13,6 +13,7 @@ import type {
   StampSource,
 } from '../editorHost';
 import { StampExtractDialog } from './StampExtractDialog';
+import type { StampExtractPreset } from './StampExtractDialog';
 import { StampPasswordDialog } from './StampPasswordDialog';
 import { StampThumbnail, stampLabel } from './StampThumbnail';
 
@@ -23,9 +24,12 @@ type Prompt =
 
 export function StampLibraryDialog({
   library,
+  extract,
   onClose,
 }: {
   readonly library: StampLibrary;
+  /** 从识别面板进来：列表读好以后直接打开「提取印章」，框放在认出来的印章上 */
+  readonly extract?: (StampExtractPreset & { readonly documentId: string }) | undefined;
   readonly onClose: () => void;
 }) {
   const host = useEditorHost();
@@ -39,8 +43,12 @@ export function StampLibraryDialog({
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  /** 「提取印章」对话框开着（盖在这个对话框上面） */
-  const [extracting, setExtracting] = useState(false);
+  /** 「提取印章」对话框开着（盖在这个对话框上面）；`preset` 是打开时一开始的样子 */
+  const [extracting, setExtracting] = useState<{ readonly preset?: StampExtractPreset } | null>(
+    null,
+  );
+  /** 打开时要直接进提取的那一次；做过就没了 */
+  const requested = useRef(extract);
   /** 密码框（盖在这个对话框上面） */
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   /** 打开密码框的按钮：密码框关了之后焦点回到它 */
@@ -73,6 +81,14 @@ export function StampLibraryDialog({
       current = false;
     };
   }, [library]);
+
+  // 和点「提取印章…」一样要等列表读好（那时这个对话框早已打开，提取对话框盖在它上面）
+  useEffect(() => {
+    const request = requested.current;
+    if (!request || entries === null) return;
+    requested.current = undefined;
+    if (request.documentId === documentId) setExtracting({ preset: request });
+  }, [entries, documentId]);
 
   // 提取印章的对话框关了之后，焦点回到打开它的按钮
   const wasExtracting = useRef(false);
@@ -293,7 +309,7 @@ export function StampLibraryDialog({
               type="button"
               className="mg-stamp-library-extract"
               disabled={pending}
-              onClick={() => setExtracting(true)}
+              onClick={() => setExtracting({})}
             >
               {t.stampLibrary.extract}
             </button>
@@ -347,8 +363,9 @@ export function StampLibraryDialog({
           kind={kind}
           library={library}
           documentId={documentId}
+          preset={extracting.preset}
           onSaved={addEntry}
-          onClose={() => setExtracting(false)}
+          onClose={() => setExtracting(null)}
         />
       ) : null}
       {prompt ? (

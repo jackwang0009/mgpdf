@@ -98,6 +98,8 @@ function result(params: OcrPageParams, version = 0): OcrPageResult {
         ],
         confidence: 0.97,
         lowConfidence: false,
+        chars: [],
+        lowChars: [],
       },
       {
         text: '收货人',
@@ -109,8 +111,15 @@ function result(params: OcrPageParams, version = 0): OcrPageResult {
         ],
         confidence: 0.6,
         lowConfidence: true,
+        chars: [],
+        lowChars: [],
       },
     ],
+    blocks: [
+      { kind: 'paragraph', lines: [0], text: 'B/L NO. MAG123' },
+      { kind: 'paragraph', lines: [1], text: '收货人' },
+    ],
+    stamps: [],
     cached: false,
   };
 }
@@ -137,8 +146,87 @@ describe('EngineSession：识别文字', () => {
         ],
         confidence: 0.97,
         lowConfidence: false,
+        chars: [],
+        lowChars: [],
       },
       expect.objectContaining({ text: '收货人', lowConfidence: true }),
+    ]);
+    expect(ocr()[1]).toMatchObject({
+      blocks: [{ kind: 'paragraph' }, { kind: 'paragraph' }],
+      stamps: [],
+    });
+  });
+
+  /** 印章里的字排在最前、表格里的排在段落前面：写进文件时照读的先后排。 */
+  function layoutResult(params: OcrPageParams): OcrPageResult {
+    const at = (y: number): OcrPageResult['lines'][number]['quad'] => [
+      [10, y],
+      [50, y],
+      [50, y + 12],
+      [10, y + 12],
+    ];
+    const line = (text: string, y: number) => ({
+      text,
+      quad: at(y),
+      confidence: 0.9,
+      lowConfidence: false,
+      chars: Array.from(text, (_, i): [number, number] => [i / text.length, (i + 1) / text.length]),
+      lowChars: [0],
+    });
+    return {
+      ...result(params),
+      lines: [line('业务章', 300), line('件数', 100), line('收货人', 20), line('公司', 40)],
+      blocks: [
+        { kind: 'paragraph', lines: [2, 3], text: '收货人公司' },
+        {
+          kind: 'table',
+          quad: at(100),
+          rows: 1,
+          columns: 1,
+          cells: [
+            {
+              row: 0,
+              column: 0,
+              rowSpan: 1,
+              columnSpan: 1,
+              quad: at(100),
+              lines: [1],
+              text: '件数',
+            },
+          ],
+        },
+      ],
+      stamps: [{ quad: at(300), shape: 'round', ink: 'red', lines: [0] }],
+    };
+  }
+
+  it('版面记进 store；写文字层照段落、表格、印章的先后送每一行，带上每个字的位置', async () => {
+    const { engine, session, ocr } = await attached(layoutResult, (params) => ({
+      version: params.baseVersion + 1,
+    }));
+    await session.recognizePage('engine-1', 0, 'mixed');
+    const company = {
+      text: '公司',
+      chars: [
+        [0, 0.5],
+        [0.5, 1],
+      ],
+      lowChars: [0],
+    };
+    expect(ocr()[0]).toMatchObject({
+      lines: expect.arrayContaining([expect.objectContaining(company)]),
+      blocks: [
+        { kind: 'paragraph' },
+        { kind: 'table', quad: [{ x: 10, y: 100 }, {}, {}, {}], cells: [{ lines: [1] }] },
+      ],
+      stamps: [{ quad: [{ x: 10, y: 300 }, {}, {}, {}], shape: 'round', ink: 'red' }],
+    });
+    await session.applyOcrLayer('engine-1', 0);
+    const [sent] = engine.transport.sent<OcrApplyLayerParams>(METHOD.OCR_APPLY_LAYER);
+    expect(sent!.lines.map((line) => line.text)).toEqual(['收货人', '公司', '件数', '业务章']);
+    expect(sent!.lines[1]!.chars).toEqual([
+      [0, 0.5],
+      [0.5, 1],
     ]);
   });
 

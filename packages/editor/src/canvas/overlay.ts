@@ -32,10 +32,10 @@ export interface OverlayScene {
   readonly pointer: { readonly x: number; readonly y: number } | null;
   /** 可见页面的屏幕矩形（画描边） */
   readonly pages: readonly Rect[];
-  /** 识别面板里查找命中的行：屏幕坐标的四点框 */
+  /** 识别面板里要填色的：查找命中的字，或者点过的一行、表格、印章。屏幕坐标的四点框 */
   readonly ocrMatches: readonly (readonly Point[])[];
-  /** 其中当前的那一处（另外描边）；没有时为 null */
-  readonly ocrFocus: readonly Point[] | null;
+  /** 当前指着的那一处（另外描边）：跨行的一处有几截；没有时是空的 */
+  readonly ocrFocus: readonly (readonly Point[])[];
   /** 校验位不对的箱号、空运单号：屏幕坐标的四点框（虚线框）。没有时可以不给 */
   readonly numberMarks?: readonly (readonly Point[])[];
   /** 悬停对象 */
@@ -215,7 +215,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   if (scene.grid?.length) drawGrid(ctx, scene.grid);
   if (scene.guides?.length) strokeLines(ctx, scene.guides, GUIDE_COLOR);
 
-  // 识别文字的查找高亮：命中的行半透明填充，当前那一处再描一圈
+  // 识别文字的查找高亮：命中的字半透明填充，当前那一处再描一圈
   if (scene.ocrMatches.length > 0) {
     ctx.fillStyle = palette.searchHighlight;
     ctx.globalAlpha = 0.3;
@@ -225,11 +225,13 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     }
     ctx.globalAlpha = 1;
   }
-  if (scene.ocrFocus) {
+  if (scene.ocrFocus.length > 0) {
     ctx.strokeStyle = palette.searchHighlight;
     ctx.lineWidth = 2;
-    tracePolygon(ctx, scene.ocrFocus);
-    ctx.stroke();
+    for (const quad of scene.ocrFocus) {
+      tracePolygon(ctx, quad);
+      ctx.stroke();
+    }
     ctx.lineWidth = 1;
   }
 

@@ -76,6 +76,13 @@ type Drag =
       readonly origin: NormalBox;
     };
 
+/** 从识别面板进来时一开始的样子：来源是当前文档的 `page` 页，框已经放在印章上，颜色选好。 */
+export interface StampExtractPreset {
+  readonly page: number;
+  readonly box: NormalBox;
+  readonly ink: StampInkChoice;
+}
+
 const INK_CHOICES: readonly StampInkChoice[] = ['auto', 'red', 'blue', 'black'];
 const HANDLES: readonly BoxHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 /** 方向键一次挪多少（图的比例），按住 Shift 挪得多些。 */
@@ -112,12 +119,13 @@ function inkChoiceLabel(choice: StampInkChoice): string {
  * 「提取印章」对话框（方案 11.6）：从照片、扫描图或当前文档的一页里框出印章，按颜色把印迹分出来、去掉纸和压在
  * 下面的字，看预览、调强度，存进印章库（透明背景的 PNG）。盖在印章库对话框上面，存好或取消后回到它。
  * 分离颜色、去杂点、裁边在界面里算（`stampExtract.ts`），页面来源的高清图向宿主要（`renderRegion`）。
- * 存的时候不能关；存不成就留着，把原因写在底部。
+ * 存的时候不能关；存不成就留着，把原因写在底部。`preset` 只定一开始的样子，之后照常调。
  */
 export function StampExtractDialog({
   kind,
   library,
   documentId,
+  preset,
   onSaved,
   onClose,
 }: {
@@ -125,6 +133,7 @@ export function StampExtractDialog({
   readonly library: StampLibrary;
   /** 现在活动的文档，没有时为 null；来源可以选它的页面 */
   readonly documentId: string | null;
+  readonly preset?: StampExtractPreset | undefined;
   /** 存进印章库之后、对话框关闭之前，参数是库里的那一条 */
   readonly onSaved: (entry: StampEntry) => void;
   readonly onClose: () => void;
@@ -164,7 +173,7 @@ export function StampExtractDialog({
   );
   const [fileProblem, setFileProblem] = useState<string | null>(null);
   const [pageIndex, setPageIndex] = useState(() =>
-    clampInt(currentPage, 0, Math.max(0, pageCount - 1)),
+    clampInt(preset?.page ?? currentPage, 0, Math.max(0, pageCount - 1)),
   );
   const [pageSource, setPageSource] = useState<{
     readonly index: number;
@@ -172,13 +181,16 @@ export function StampExtractDialog({
   } | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [pageProblem, setPageProblem] = useState<string | null>(null);
-  const [box, setBox] = useState<NormalBox | null>(null);
+  // 预先放好的框是照页面放的：来源不是页面（取不了页面、不许复制）时不放
+  const [box, setBox] = useState<NormalBox | null>(() =>
+    preset && pageAvailable && !copyRestricted ? preset.box : null,
+  );
   const [dragging, setDragging] = useState(false);
   const [region, setRegion] = useState<Region | null>(null);
   const [regionBusy, setRegionBusy] = useState(false);
   const [regionProblem, setRegionProblem] = useState<string | null>(null);
   const [ink, setInk] = useState<StampInkChoice>(
-    kind === 'signature' ? 'black' : DEFAULT_STAMP_EXTRACT_OPTIONS.ink,
+    preset?.ink ?? (kind === 'signature' ? 'black' : DEFAULT_STAMP_EXTRACT_OPTIONS.ink),
   );
   const [strength, setStrength] = useState(DEFAULT_STAMP_EXTRACT_OPTIONS.strength);
   const [despeckle, setDespeckle] = useState(DEFAULT_STAMP_EXTRACT_OPTIONS.despeckle);

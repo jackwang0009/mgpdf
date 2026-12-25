@@ -331,6 +331,8 @@ describe('存为模板时的检查', () => {
         status: 'done',
         language: 'mixed',
         lines: [],
+        blocks: [],
+        stamps: [],
         elapsedMs: 1,
         stale: false,
       });

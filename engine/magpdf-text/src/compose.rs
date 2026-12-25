@@ -107,6 +107,17 @@ pub struct ComposedLine {
     pub charcodes: Vec<u32>,
     /// 字号为 1 时这一行有多宽（em），按字体的进距，不算字偶距。
     pub em_width: f32,
+    /// 逐字排的行（[`shared_font_for_lines_by_char`]）里，和 `charcodes` 一一对应的每个字。塑形的行是空的。
+    pub chars: Vec<ComposedChar>,
+}
+
+/// 逐字排的行里的一个字。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposedChar {
+    /// 是传进来那一行的第几个字（按 `chars()` 数）：丢掉的字不在里面，序号会跳过。
+    pub index: usize,
+    /// 进距，千分之一 em，和 PDFium 排这个字时用的一样（字体单位换过来时舍去小数，不是四舍五入）。
+    pub advance: u16,
 }
 
 /// 给 `lines` 挑一份覆盖它们的字体（`family` 族，有中文时按 [`covering_match`] 换成黑体），
@@ -115,6 +126,34 @@ pub struct ComposedLine {
 pub fn shared_font_for_lines<'doc>(
     doc: &'doc Document<'_>,
     lines: &[&str],
+    family: Family,
+) -> Result<SharedLines<'doc>, ComposeError> {
+    compose_shared(doc, lines, &[], family)
+}
+
+/// 同 [`shared_font_for_lines`]，`by_char` 里标成 `true` 的行（和 `lines` 一一对应，少给的算 `false`）不塑形，
+/// 一个字对一个字形（按字体的 cmap）：不出连字、不换顺序，字符码和字一一对应，调用方能给每个字单独摆位置
+/// （OCR 文字层里带每个字位置的行）。
+pub fn shared_font_for_lines_by_char<'doc>(
+    doc: &'doc Document<'_>,
+    lines: &[&str],
+    by_char: &[bool],
+    family: Family,
+) -> Result<SharedLines<'doc>, ComposeError> {
+    compose_shared(doc, lines, by_char, family)
+}
+
+/// 一行写进子集之前备好的字形。
+enum PreparedLine {
+    Shaped(shaping::ShapedRun),
+    /// （第几个字，原字体里的 GID）。
+    ByChar(Vec<(usize, u16)>),
+}
+
+fn compose_shared<'doc>(
+    doc: &'doc Document<'_>,
+    lines: &[&str],
+    by_char: &[bool],
     family: Family,
 ) -> Result<SharedLines<'doc>, ComposeError> {
     let lib = FontLibrary::shared();
@@ -138,8 +177,24 @@ pub fn shared_font_for_lines<'doc>(
     }
     let mut glyphs = BTreeSet::from([0_u16]);
     let mut codepoints = BTreeMap::new();
-    let mut shaped_lines = Vec::with_capacity(lines.len());
-    for line in lines {
+    let mut prepared = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if by_char.get(i).copied().unwrap_or(false) {
+            let mut chars = Vec::new();
+            for (index, ch) in line.chars().enumerate() {
+                if dropped.contains(&ch) {
+                    continue;
+                }
+                // 盖不住的字上面已经丢掉了，剩下的都查得到
+                if let Some(gid) = face.glyph_for_char(ch) {
+                    glyphs.insert(gid);
+                    codepoints.entry(gid).or_insert(ch);
+                    chars.push((index, gid));
+                }
+            }
+            prepared.push(PreparedLine::ByChar(chars));
+            continue;
+        }
         let kept: String = line.chars().filter(|c| !dropped.contains(c)).collect();
         let shaped = shaping::shape(face.data(), face.index(), &kept)
             .map_err(|e| ComposeError::Failed(e.to_string()))?;
@@ -155,32 +210,54 @@ pub fn shared_font_for_lines<'doc>(
                 codepoints.entry(g.gid).or_insert(ch);
             }
         }
-        shaped_lines.push(shaped);
+        prepared.push(PreparedLine::Shaped(shaped));
     }
     let subset = subset_face(&face, &glyphs, &codepoints)
         .map_err(|e| ComposeError::Failed(e.to_string()))?;
-    let mut composed = Vec::with_capacity(shaped_lines.len());
-    for shaped in &shaped_lines {
-        let charcodes = shaped
-            .glyphs
-            .iter()
-            .map(|g| {
-                subset
-                    .charcode(g.gid)
-                    .ok_or_else(|| ComposeError::Failed(format!("塑形 GID {} 不在子集里", g.gid)))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // 按字体本身的进距量（PDF 里画字用的就是它），不用塑形的结果：塑形带了字偶距（“TA”挤近一点），
-        // 而写进去的字符码之间没有调整，按塑形的宽度拉伸会超出去。
-        let em_width = charcodes
-            .iter()
-            .filter_map(|code| u16::try_from(*code).ok())
-            .map(|gid| f32::from(subset.advance.get(&gid).copied().unwrap_or(0)))
-            .sum::<f32>()
-            / 1000.0;
+    let charcode = |gid: u16| {
+        subset
+            .charcode(gid)
+            .ok_or_else(|| ComposeError::Failed(format!("塑形 GID {gid} 不在子集里")))
+    };
+    // 按字体本身的进距量（PDF 里画字用的就是它），不用塑形的结果：塑形带了字偶距（“TA”挤近一点），
+    // 而写进去的字符码之间没有调整，按塑形的宽度拉伸会超出去。
+    let advance = |code: u32| {
+        u16::try_from(code)
+            .ok()
+            .and_then(|gid| subset.advance.get(&gid))
+            .map_or(0.0, |&units| f32::from(units))
+    };
+    let mut composed = Vec::with_capacity(prepared.len());
+    for line in &prepared {
+        let (charcodes, chars) = match line {
+            PreparedLine::Shaped(shaped) => {
+                let codes = shaped
+                    .glyphs
+                    .iter()
+                    .map(|g| charcode(g.gid))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (codes, Vec::new())
+            }
+            PreparedLine::ByChar(by_char) => {
+                let mut codes = Vec::with_capacity(by_char.len());
+                let mut chars = Vec::with_capacity(by_char.len());
+                let units_per_em = u32::from(face.units_per_em().max(1));
+                for &(index, gid) in by_char {
+                    codes.push(charcode(gid)?);
+                    let advance = u32::from(face.advance_units(gid)) * 1000 / units_per_em;
+                    chars.push(ComposedChar {
+                        index,
+                        advance: u16::try_from(advance).unwrap_or(u16::MAX),
+                    });
+                }
+                (codes, chars)
+            }
+        };
+        let em_width = charcodes.iter().map(|&code| advance(code)).sum::<f32>() / 1000.0;
         composed.push(ComposedLine {
             charcodes,
             em_width,
+            chars,
         });
     }
     let font = load_subset_font(doc, &subset).map_err(ComposeError::Failed)?;

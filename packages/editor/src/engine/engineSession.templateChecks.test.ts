@@ -42,8 +42,12 @@ function recognized(params: OcrPageParams): OcrPageResult {
         ],
         confidence: 0.97,
         lowConfidence: false,
+        chars: [],
+        lowChars: [],
       },
     ],
+    blocks: [{ kind: 'paragraph', lines: [0], text: '收货人' }],
+    stamps: [],
     cached: false,
   };
 }
