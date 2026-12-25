@@ -19,6 +19,9 @@
 # 暂存目录里的程序可以直接运行、测试（apps/desktop/e2e/smoke.mjs 等用 MAGPDF_DESKTOP_BIN 指过去）。
 # 这个脚本不会运行做出来的安装程序。
 #
+# 程序编在 target\release。那里的程序正开着（文件被占用，写不进去）时，先设环境变量 CARGO_TARGET_DIR 编到别的目录，
+# 例如 $env:CARGO_TARGET_DIR = 'D:\...\target\rel2'；安装包还是出在 target\installer。
+#
 # 第一次打包时 Tauri 会自己从 GitHub 下载 NSIS 和它的插件，放在 %LOCALAPPDATA%\tauri，所以要能连上 GitHub。
 # 签名：不给 -SignCommand 就不签名（最后会提醒）。给了就原样传给 Tauri 的 bundle.windows.signCommand：
 # 命令里用 %1 代表要签名的文件；Tauri 按空格拆命令，所以命令和参数里不能有空格，复杂的签名写成脚本再在这里调用。
@@ -234,7 +237,14 @@ Invoke-Native 'cargo' @('build', '--release', '-p', 'magpdf-engine-proc') 'build
 # 发布版要带 tauri/custom-protocol，界面才从程序里读；不带的话窗口会去连开发服务器，是一片空白
 Invoke-Native 'cargo' @('build', '--release', '-p', 'magpdf-desktop', '--features', 'tauri/custom-protocol') 'build-desktop.log'
 
-$release = Join-Path $repo 'target\release'
+# cargo 和 Tauri 都认 CARGO_TARGET_DIR，这里跟着它走
+$targetDir = Join-Path $repo 'target'
+if ($env:CARGO_TARGET_DIR) {
+    $targetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR)
+    # 打包时换了当前目录，相对路径会指到别处
+    $env:CARGO_TARGET_DIR = $targetDir
+}
+$release = Join-Path $targetDir 'release'
 $desktopExe = Join-Path $release 'magpdf-desktop.exe'
 $engineExe = Join-Path $release 'magpdf-engine.exe'
 $builtDll = Join-Path $release 'pdfium.dll'
@@ -284,10 +294,10 @@ foreach ($relative in $ortInstalled) {
 }
 foreach ($relative in $fontFiles) { Add-Staged (Join-Path $fontsDir $relative) ('fonts\' + $relative) }
 
-# 摆进去的 pdfium.dll 必须和 third_party/pdfium-prebuilt 里的是同一份（target\release 里的可能是换库之前留下的旧文件）
+# 摆进去的 pdfium.dll 必须和 third_party/pdfium-prebuilt 里的是同一份（编译目录里的可能是换库之前留下的旧文件）
 $stagedDllSha = Get-Sha256 (Join-Path $staging 'pdfium.dll')
 if ($stagedDllSha -ne $prebuiltSha) {
-    throw "target\release\pdfium.dll（$stagedDllSha）和 third_party/pdfium-prebuilt/bin/pdfium.dll（$prebuiltSha）不是同一份。运行 cargo clean -p pdfium-sys 后重新打包"
+    throw "$builtDll（$stagedDllSha）和 third_party/pdfium-prebuilt/bin/pdfium.dll（$prebuiltSha）不是同一份。运行 cargo clean -p pdfium-sys 后重新打包"
 }
 
 # 摆进去的程序和 DLL 用到的 VC++ 运行库都要在暂存目录里（换编译器、换 ONNX Runtime 之后可能多用一个）。
@@ -309,7 +319,7 @@ Write-Host "    暂存目录：$($stagedFiles.Count) 个文件；pdfium.dll 和 
 # --- 第 4 部分：打包 -------------------------------------------------------------------------------------------
 Write-Step '打包（tauri bundle，只出 NSIS）'
 # 资源映射不写进 tauri.conf.json：tauri-build 编译桌面程序时会按它去找文件，暂存目录不在的时候编译就失败了。
-# 这里临时写一份配置，用 --config 合并进去（只在打包这一步用）。主程序 Tauri 自己从 target\release 取（已核对和暂存目录里的一样）。
+# 这里临时写一份配置，用 --config 合并进去（只在打包这一步用）。主程序 Tauri 自己从编译目录取（已核对和暂存目录里的一样）。
 $resources = [ordered]@{}
 $resources[(Join-Path $staging 'magpdf-engine.exe')] = 'magpdf-engine.exe'
 $resources[(Join-Path $staging 'pdfium.dll')] = 'pdfium.dll'
@@ -330,7 +340,7 @@ if (Test-Path -LiteralPath $bundleDir) {
 }
 Push-Location (Join-Path $repo 'apps\desktop')
 try {
-    # --no-binary-patching：不改写 target\release\magpdf-desktop.exe，装进包里的和暂存目录里测过的是同一份
+    # --no-binary-patching：不改写编译目录里的 magpdf-desktop.exe，装进包里的和暂存目录里测过的是同一份
     Invoke-Native 'pnpm' @('exec', 'tauri', 'bundle', '--verbose', '--bundles', 'nsis', '--no-binary-patching', '--config', $bundleConfigPath) 'build-bundle.log'
 } finally {
     Pop-Location
@@ -346,7 +356,7 @@ if ((Get-Sha256 $desktopExe) -ne (Get-Sha256 $stagedMain)) {
         Copy-Item -LiteralPath $desktopExe -Destination $stagedMain -Force
         Write-Host '    主程序被签了名，暂存目录里的那份也换成签名后的'
     } else {
-        throw 'target\release\magpdf-desktop.exe 在打包时被改过，和暂存目录里的不一样：装进包里的不是测过的那份'
+        throw "$desktopExe 在打包时被改过，和暂存目录里的不一样：装进包里的不是测过的那份"
     }
 }
 
