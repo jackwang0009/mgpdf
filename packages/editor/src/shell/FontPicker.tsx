@@ -25,6 +25,8 @@ interface Row {
   readonly label: string;
   /** 不许嵌入的字体：置灰，不能选 */
   readonly disabled: boolean;
+  /** 随程序带的字体：名字用它自己的字样，右边标“内置” */
+  readonly builtin?: boolean;
   readonly title: string | undefined;
 }
 
@@ -59,10 +61,11 @@ function matches(name: string, query: string): boolean {
 }
 
 /**
- * 字体下拉：按钮上显示现在的字体，点开是搜索框加系统字体列表。列表是引擎排好的顺序（有汉字的在前，不再排），
- * 几百项也只画眼前的几行；按族名和别名搜索，不分大小写。每一项用界面字体显示名字（不用它自己的字体，几百款一起
- * 加载会卡）。许可不允许嵌入的置灰、不能选。最上面可以有一项“自动”（文本组件用，空字符串）。
- * 读不到系统字体时列表里只有“自动”和现在的值，旁边提示一句。
+ * 字体下拉：按钮上显示现在的字体，点开是搜索框加系统字体列表。列表是引擎排好的顺序（有汉字的系统字体、内置字体、
+ * 别的系统字体，不再排），几百项也只画眼前的几行；按族名和别名搜索，不分大小写。每一项用界面字体显示名字（不用它
+ * 自己的字体，几百款一起加载会卡），只有随程序带的几款内置字体例外：浏览器按名字找不到它们，看得见时装进页面，
+ * 用自己的字样显示，右边标“内置”，搜“内置”也列出它们。许可不允许嵌入的置灰、不能选。最上面可以有一项“自动”
+ * （文本组件用，空字符串）。读不到系统字体时列表里只有“自动”和现在的值，旁边提示一句。
  *
  * 键盘：按钮上回车、空格、上下键打开；搜索框里上下键换一项（跳过置灰的），回车选中，Esc 关掉。
  */
@@ -118,13 +121,23 @@ export function FontPicker({
       });
     }
     if (ready) {
-      for (const font of searchFonts(fonts.fonts, wanted)) {
+      const found = new Set(searchFonts(fonts.fonts, wanted));
+      // 搜“内置”列出全部内置字体
+      const tagged = wanted !== '' && matches(t.fontPicker.builtin, wanted);
+      for (const font of fonts.fonts) {
+        const builtin = Boolean(font.builtin);
+        if (!found.has(font) && !(tagged && builtin)) continue;
         list.push({
           key: `font:${font.family}`,
           value: font.family,
           label: font.family,
           disabled: !font.embeddable,
-          title: font.embeddable ? undefined : t.fontPicker.notEmbeddable,
+          builtin,
+          title: !font.embeddable
+            ? t.fontPicker.notEmbeddable
+            : builtin
+              ? t.fontPicker.builtinTitle
+              : undefined,
         });
       }
     } else if (value !== '' && (wanted === '' || matches(shown, wanted))) {
@@ -149,6 +162,20 @@ export function FontPicker({
     rows.length,
     Math.floor(shownTop / ROW_HEIGHT) + VISIBLE_ROWS + OVERSCAN,
   );
+
+  // 内置字体的行用自己的字样显示：看得见时才装（文件要从主进程取）
+  const previewed = open
+    ? rows
+        .slice(firstRow, lastRow)
+        .filter((row) => row.builtin)
+        .map((row) => row.value)
+        .join('\n')
+    : '';
+  const { preview } = fonts;
+  useEffect(() => {
+    if (!preview || previewed === '') return;
+    for (const family of previewed.split('\n')) preview(family);
+  }, [preview, previewed]);
 
   const scrollTo = (top: number) => {
     const next = Math.max(0, top);
@@ -392,6 +419,9 @@ export function FontPicker({
                         aria-disabled={row.disabled || undefined}
                         aria-setsize={rows.length}
                         aria-posinset={index + 1}
+                        aria-label={
+                          row.builtin ? `${row.label}，${t.fontPicker.builtin}` : undefined
+                        }
                         title={row.title}
                         style={{ top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
                         onMouseMove={() => {
@@ -399,7 +429,21 @@ export function FontPicker({
                         }}
                         onClick={() => choose(row)}
                       >
-                        {row.label}
+                        {row.builtin ? (
+                          <>
+                            <span
+                              className="mg-font-option-name"
+                              style={{
+                                fontFamily: `${JSON.stringify(row.value)}, var(--mg-font-family)`,
+                              }}
+                            >
+                              {row.label}
+                            </span>
+                            <span className="mg-font-builtin">{t.fontPicker.builtin}</span>
+                          </>
+                        ) : (
+                          row.label
+                        )}
                       </div>
                     );
                   })}

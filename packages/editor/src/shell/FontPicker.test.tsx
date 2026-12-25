@@ -7,7 +7,7 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DocumentEditor } from '../document/documentEditor';
 import { MOCK_FONTS } from '../document/mockFonts';
-import { FAKE_FONTS } from '../engine/fakeEngine';
+import { FAKE_BUILTIN_FONTS, FAKE_FONTS, FAKE_FONTS_WITH_BUILTIN } from '../engine/fakeEngine';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
@@ -505,6 +505,9 @@ describe('系统字体列表 useSystemFonts', () => {
         <button type="button" onClick={fonts.retry}>
           重试
         </button>
+        <button type="button" onClick={() => fonts.preview?.('MagPDF 楷体')}>
+          装
+        </button>
       </div>
     );
   }
@@ -579,6 +582,14 @@ describe('系统字体列表 useSystemFonts', () => {
     expect(status().startsWith('ready:')).toBe(true);
   });
 
+  it('内置字体要用自己的字样时向修改入口要（用常规体）', async () => {
+    const use = vi.fn(() => Promise.resolve(null));
+    const listFonts = () => Promise.resolve(FAKE_FONTS_WITH_BUILTIN);
+    await mount({ ...bareEditor(listFonts), useBuiltinFont: use });
+    act(() => [...container!.querySelectorAll('button')][1]!.click());
+    expect(use).toHaveBeenCalledWith('MagPDF 楷体', false);
+  });
+
   it('模拟文档（修改入口不会问字体）：用写死的小列表', async () => {
     await mount(bareEditor());
     expect(status()).toBe(`ready:${mockNames}`);
@@ -587,5 +598,79 @@ describe('系统字体列表 useSystemFonts', () => {
   it('没有修改入口：也用写死的小列表', async () => {
     await mount(undefined);
     expect(status()).toBe(`ready:${mockNames}`);
+  });
+});
+
+describe('字体下拉：内置字体', () => {
+  const builtinFonts = (preview?: (family: string) => void): SystemFonts => ({
+    ...ready(FAKE_FONTS_WITH_BUILTIN),
+    ...(preview ? { preview } : {}),
+  });
+  /** 一行的字体名（内置字体的行右边还有“内置”两个字） */
+  const nameOf = (entry: Element) =>
+    entry.querySelector('.mg-font-option-name')?.textContent ?? entry.textContent;
+  const optionNames = () => options().map(nameOf);
+  const row = (name: string) => options().find((entry) => nameOf(entry) === name)!;
+
+  it('顺序照引擎给的；内置字体的行右边标“内置”、读屏读得出、悬停有说明，名字用它自己的字样', () => {
+    render({ fonts: builtinFonts(), allowAuto: false });
+    open();
+    expect(optionNames()).toEqual(FAKE_FONTS_WITH_BUILTIN.map((font) => font.family));
+    const kai = row('MagPDF 楷体');
+    expect(kai.querySelector('.mg-font-builtin')!.textContent).toBe(t.fontPicker.builtin);
+    expect(kai.getAttribute('aria-label')).toBe(`MagPDF 楷体，${t.fontPicker.builtin}`);
+    expect(kai.title).toBe(t.fontPicker.builtinTitle);
+    const name = kai.querySelector<HTMLElement>('.mg-font-option-name')!;
+    expect(name.style.fontFamily).toContain('MagPDF 楷体');
+    // 系统字体的行和以前一样：只有名字，用界面字体
+    const song = row('宋体');
+    expect(song.querySelector('.mg-font-builtin')).toBeNull();
+    expect(song.textContent).toBe('宋体');
+    expect(song.hasAttribute('aria-label')).toBe(false);
+    expect(song.hasAttribute('title')).toBe(false);
+    expect(song.style.fontFamily).toBe('');
+  });
+
+  it('按钮上只写名字（值是别名也一样），列表里那一行选中', () => {
+    render({ value: 'MagPDF Kai', fonts: builtinFonts() });
+    expect(trigger().textContent).toContain('MagPDF 楷体');
+    expect(trigger().textContent).not.toContain(t.fontPicker.builtin);
+    open();
+    expect(row('MagPDF 楷体').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('搜“内置”列出全部内置字体（名字里没有这两个字）；族名、别名照样能搜', () => {
+    render({ fonts: builtinFonts(), allowAuto: false });
+    open();
+    type(search(), '内置');
+    expect(optionNames()).toEqual(FAKE_BUILTIN_FONTS.map((font) => font.family));
+    type(search(), 'zhuque');
+    expect(optionNames()).toEqual(['朱雀仿宋（预览测试版）']);
+    type(search(), '黑');
+    expect(optionNames()).toEqual(['微软雅黑', '黑体', 'MagPDF 黑体']);
+  });
+
+  it('看得见的内置字体才装：没打开不装，滚到哪里装到哪里', () => {
+    const preview = vi.fn();
+    const plain: readonly SystemFont[] = Array.from({ length: 40 }, (_, index) => ({
+      family: `Font ${index}`,
+      aliases: [],
+      embeddable: true,
+      cjk: false,
+      bold: false,
+      italic: false,
+    }));
+    const fonts: SystemFonts = { ...ready([...plain, ...FAKE_BUILTIN_FONTS]), preview };
+    render({ fonts, allowAuto: false });
+    expect(preview).not.toHaveBeenCalled();
+    open();
+    expect(preview).not.toHaveBeenCalled();
+    act(() => {
+      listbox().scrollTop = 24 * 40;
+      listbox().dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    expect(preview.mock.calls.map(([family]) => family as string)).toEqual(
+      FAKE_BUILTIN_FONTS.map((font) => font.family),
+    );
   });
 });

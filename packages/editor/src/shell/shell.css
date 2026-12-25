@@ -1210,6 +1210,20 @@
   color: var(--mg-text-muted);
   opacity: 0.55;
 }
+/* 内置字体的行：名字用它自己的字样，右边一个小字“内置” */
+.mg-font-option-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mg-font-builtin {
+  flex: none;
+  margin-left: 8px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: 400;
+}
 
 /* ---- 字符面板、段落面板 ---- */
 .mg-panel-caption {

@@ -12,6 +12,8 @@ pdfium-sys.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
+# 读内置字体清单 assets/fonts/manifest.json（方案 5.4）
+serde_json.workspace = true
 # 塑形（方案 5.3 的 HarfBuzz）：HarfBuzz 官方的纯 Rust 移植，移植自 HarfBuzz 15.0，MIT。
 # 不用 rustybuzz：已被维护者标记为停止维护（RUSTSEC-2026-0206），cargo deny 会失败。
 harfrust = "0.15.0"
@@ -21,9 +23,9 @@ subsetter = "0.2.6"
 # 字形轮廓（PDFium 的 FPDFFont_GetGlyphPath 依赖 freetype，用子集字体的新 GID 取不到原字形的轮廓），
 # 直接读子集字体文件画字形，用 FPDFPageObj_CreateNewPath + 贝塞尔建路径对象。Apache-2.0 或 MIT。
 skrifa = "0.42.1"
-
-[dev-dependencies]
-serde_json.workspace = true
+# CFF 轮廓的子集改成 TrueType 轮廓（src/glyf.rs）。和 subsetter 用的是同一版本，不多装东西
+kurbo = "0.13.1"
+write-fonts = "0.48.1"
 
 [lints]
 workspace = true

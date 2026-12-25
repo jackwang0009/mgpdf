@@ -68,6 +68,8 @@ pub struct FontFace {
     postscript_name: String,
     /// 按需一次性建立的 GID → 首选 Unicode 反向映射，避免大字体逐 GID 扫描整张 cmap。
     gid_to_char: OnceLock<BTreeMap<u16, char>>,
+    /// 子集装进 PDF 时名字前面要加子集标记（内置字体，见 [`Self::tags_subsets`]）。
+    tag_subsets: bool,
 }
 
 impl std::fmt::Debug for FontFace {
@@ -109,6 +111,7 @@ impl FontFace {
             origin: origin.to_owned(),
             postscript_name,
             gid_to_char: OnceLock::new(),
+            tag_subsets: false,
         })
     }
 
@@ -159,6 +162,15 @@ impl FontFace {
     /// 字体内部的 PostScript 名。
     pub fn postscript_name(&self) -> &str {
         &self.postscript_name
+    }
+
+    /// 这个字体的子集装进 PDF 时，名字写成 `ABCDEF+MagPDFHei-Regular` 这样（内置字体，方案 5.4）。
+    pub(crate) fn tags_subsets(&self) -> bool {
+        self.tag_subsets
+    }
+
+    pub(crate) fn tag_subsets(&mut self) {
+        self.tag_subsets = true;
     }
 
     /// 字体是否为 CFF 轮廓（OpenType/CFF，PDF 里作 CIDFontType0）。

@@ -1,8 +1,16 @@
 //! 单元测试用的合成排版器：按简单的字宽规则把字符串铺成字形，构造 [`PageText`]。
 //! 字宽：拉丁字母 0.5em、数字 0.55em、空格 0.28em、CJK 1em；每次调用 `text*` 是一个文字对象。
 
+use std::path::PathBuf;
+
 use crate::geom::{Point, Rect};
 use crate::glyph::{Glyph, PageText};
+
+/// 随程序带的字体目录（仓库的 `assets/fonts`）；里面没有字体文件（没跑过 `scripts/build-fonts.ps1`、CI）时是
+/// `None`，用到内置字体的测试跳过。
+pub(crate) fn builtin_fonts_dir() -> Option<PathBuf> {
+    crate::fontmatch::builtin_fonts_dir().filter(|dir| dir.join("MagPDFHei-Regular.otf").is_file())
+}
 
 pub(crate) struct Typesetter {
     page: PageText,

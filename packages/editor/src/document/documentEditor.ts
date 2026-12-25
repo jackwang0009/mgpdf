@@ -12,6 +12,7 @@ import type {
   WrongNumbers,
 } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
+import type { BuiltinFontUse } from './builtinFonts';
 import type {
   AppColor,
   ObjectColorInfo,
@@ -419,6 +420,12 @@ export interface DocumentEditor {
    * 一次，之后用缓存；问不到时拒绝，下一次再问。
    */
   listFonts?(): Promise<readonly SystemFont[]>;
+  /**
+   * 让 `name` 指的内置字体能在页面上显示（`name` 是字体下拉里的族名或别名，或者原有文字在 PDF 里的字体名；
+   * `bold` 要粗体）：还没装进页面的话向主进程要字体文件装上。返回 CSS 里该写的族名和粗细；不是内置字体、拿不到
+   * 时返回 null（用后备字体显示）。不会拒绝。
+   */
+  useBuiltinFont?(name: string, bold: boolean): Promise<BuiltinFontUse | null>;
   /**
    * 这几页上用到的字体（`font.document`，字体面板用）：每页一项，顺序和 `pages` 一样；`pages` 是页序号，一次最多
    * 100 页，不能重复。只读：不进编辑队列、不产生历史记录，但会等这份文档排着的修改都发出去再问，查到的是修改之后的

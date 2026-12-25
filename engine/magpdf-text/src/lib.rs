@@ -27,6 +27,7 @@ pub mod fontfile;
 pub mod fontmap;
 pub mod fontmatch;
 pub mod geom;
+mod glyf;
 pub mod glyph;
 pub mod layout;
 pub mod line;

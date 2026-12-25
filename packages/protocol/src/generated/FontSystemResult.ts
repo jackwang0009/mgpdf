@@ -2,7 +2,7 @@
 import type { SystemFont } from "./SystemFont";
 
 /**
- * `font.system` 的返回值：按族名排好序（有汉字的在前，各自按名字排），没有重复的族。
+ * `font.system` 的返回值：有汉字的系统字体在前，随程序带的字体在中间，其余系统字体在后，各自按族名排，没有重复的族。
  * 不带参数。字体列表在引擎进程里只扫一次。
  */
 export type FontSystemResult = { fonts: Array<SystemFont>, };

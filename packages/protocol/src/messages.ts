@@ -98,6 +98,7 @@ export type { FontChoice } from './generated/FontChoice';
 export type { EditSetTextFontParams } from './generated/EditSetTextFontParams';
 export type { EditSetTextFontResult } from './generated/EditSetTextFontResult';
 export type { SystemFont } from './generated/SystemFont';
+export type { BuiltinFont } from './generated/BuiltinFont';
 export type { FontSubstitution } from './generated/FontSubstitution';
 export type { FontSystemResult } from './generated/FontSystemResult';
 export type { FontDocumentParams } from './generated/FontDocumentParams';

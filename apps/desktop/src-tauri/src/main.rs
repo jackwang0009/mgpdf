@@ -9,6 +9,7 @@
 
 mod app;
 mod batch_job;
+mod builtin_fonts;
 mod console;
 mod diagnostics;
 mod doc_pin;

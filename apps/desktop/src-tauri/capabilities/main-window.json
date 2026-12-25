@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "主窗口能做的事：收主进程转发的引擎事件，调用应用自己的命令（文档类的、模板管理的十个、套打底图的三个、批量生成的两个、打印的十个、导出为图片的两个、导出原图的两个、优化保存的两个、崩溃恢复的两个、打开密码的三个、用权限密码解开限制的一个、取瓦片走共享缓冲区的三个、“关于”和诊断包的六个、打开用户手册的一个、最近使用的四个、快捷键导入导出的两个）。别的 Tauri 接口一概不开。",
+  "description": "主窗口能做的事：收主进程转发的引擎事件，调用应用自己的命令（文档类的、模板管理的十个、套打底图的三个、批量生成的两个、打印的十个、导出为图片的两个、导出原图的两个、优化保存的两个、崩溃恢复的两个、打开密码的三个、用权限密码解开限制的一个、取瓦片走共享缓冲区的三个、“关于”和诊断包的六个、打开用户手册的一个、取内置字体文件的一个、最近使用的四个、快捷键导入导出的两个）。别的 Tauri 接口一概不开。",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
@@ -78,6 +78,7 @@
     "allow-diagnostics-export",
     "allow-reveal-diagnostics",
     "allow-log-ui-error",
-    "allow-open-manual"
+    "allow-open-manual",
+    "allow-builtin-font"
   ]
 }

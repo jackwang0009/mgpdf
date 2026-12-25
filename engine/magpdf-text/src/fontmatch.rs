@@ -1,12 +1,13 @@
-//! 字体来源（方案 5.4）：系统字体与内置开源字体。
+//! 字体来源（方案 5.4）：系统字体、`MAGPDF_FONT_DIR` 和内置字体。
 //!
-//! 1. 系统字体：读 `C:\Windows\Fonts` 下的字体文件，按 OS/2 fsType 判断能否嵌入；
-//! 2. 内置开源字体：`assets/fonts/` 里的子集（OFL 1.1，按 OFL 改名），随软件分发；
-//! 3. 网络：环境变量 `MAGPDF_FONT_DIR` 指向额外字体目录时一并扫描（CI 与评测用）。
-//!
-//! 内置子集缺失时只用系统字体，报告里会写明（网络下载的字体不入库，避免无谓的体积）。
+//! 1. 系统字体：读 `%WINDIR%\Fonts` 下的字体文件，按 OS/2 fsType 判断能否嵌入；
+//! 2. 环境变量 `MAGPDF_FONT_DIR` 指的目录（CI 与评测用）：和系统字体一样算，同分时排在系统字体前面；
+//! 3. 内置字体：随程序带的开源中文字体（`assets/fonts/manifest.json` 列的那几个，安装后在程序旁边的 `fonts`）。
+//!    系统里没有这一族、或者别的字体都写不出时才用（[`FontLibrary::ranked_tiers`]）。没有这些文件时（开发机没跑过
+//!    脚本、CI）一切照旧。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -61,6 +62,8 @@ impl Family {
             "heiti",
             "simhei",
             "stheiti",
+            "magpdfhei",
+            "magpdf hei",
             "黑体",
             "sourcehan-",
             "sourcehansans",
@@ -100,6 +103,18 @@ impl Family {
     }
 }
 
+/// 字体文件从哪里来（方案 5.4）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FontSource {
+    /// 系统字体目录。
+    #[default]
+    System,
+    /// `MAGPDF_FONT_DIR` 指的目录。
+    Extra,
+    /// 随程序带的字体。
+    Builtin,
+}
+
 /// 一个候选字体。
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -113,8 +128,8 @@ pub struct Candidate {
     pub name: String,
     /// name 表家族名（如 "Times New Roman"），用于同名匹配。
     pub family_name: String,
-    /// 是否内置（`assets/fonts` 或 `MAGPDF_FONT_DIR`）。
-    pub builtin: bool,
+    /// 从哪里来。
+    pub source: FontSource,
     /// OS/2 fsType；`None` 表示字体没有 OS/2 表。
     pub fs_type: Option<u16>,
     /// 家族名的简体中文写法（`name` 表 ID 1，语言 0x0804），没有时为 `None`。
@@ -142,7 +157,7 @@ impl Default for Candidate {
             italic: false,
             name: String::new(),
             family_name: String::new(),
-            builtin: false,
+            source: FontSource::System,
             fs_type: None,
             family_zh: None,
             family_others: Vec::new(),
@@ -222,6 +237,16 @@ pub struct SystemFamily {
     pub cjk: bool,
     /// 各个样式的字体文件在 [`FontLibrary::candidates`] 里的下标：常规、粗体、斜体、粗斜体。
     faces: [Option<usize>; 4],
+    /// 整个族都来自内置字体时的文件名；有一个文件来自系统（或 `MAGPDF_FONT_DIR`）就算系统的，是 `None`。
+    builtin: Option<BuiltinFiles>,
+}
+
+/// 内置字体族的文件名（字体目录里的，不带目录），界面用它向主进程要字体文件来显示字样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinFiles {
+    pub regular: String,
+    /// 没有真的粗体文件时是 `None`。
+    pub bold: Option<String>,
 }
 
 impl SystemFamily {
@@ -233,6 +258,11 @@ impl SystemFamily {
     /// 有斜体的字体文件（粗斜体不算）。
     pub fn has_italic(&self) -> bool {
         self.faces[2].is_some()
+    }
+
+    /// 内置字体族的文件名，系统里的族是 `None`。
+    pub fn builtin(&self) -> Option<&BuiltinFiles> {
+        self.builtin.as_ref()
     }
 
     /// 要这个样式的字体文件在候选列表里的下标。不要粗体、斜体时，没有常规体的族用它有的第一个文件；
@@ -278,14 +308,17 @@ impl FontLibrary {
         }
     }
 
-    /// 扫描系统字体目录（Windows 用 `%WINDIR%\Fonts`，其他平台此时返回空表）与内置字体目录。
+    /// 扫描系统字体目录（Windows 用 `%WINDIR%\Fonts`，其他平台此时返回空表）、`MAGPDF_FONT_DIR` 和内置字体。
     pub fn scan_default() -> Self {
         let mut lib = Self::default();
         if let Some(dir) = system_fonts_dir() {
-            lib.add_dir(&dir, false);
+            lib.add_dir(&dir, FontSource::System);
         }
-        for dir in builtin_dirs() {
-            lib.add_dir(&dir, true);
+        for dir in FontConfig::from_env().extra_dirs {
+            lib.add_dir(&dir, FontSource::Extra);
+        }
+        if let Some(dir) = builtin_fonts_dir() {
+            lib.add_builtin_dir(&dir);
         }
         lib
     }
@@ -296,9 +329,8 @@ impl FontLibrary {
         LIB.get_or_init(Self::scan_default)
     }
 
-    /// 加入一个目录下的全部字体（`.ttf`/`.otf`/`.ttc`，TTC 只取第 0 面，Windows 的字体集合
-    /// 第 0 面就是常规体）。
-    pub fn add_dir(&mut self, dir: &Path, builtin: bool) {
+    /// 加入一个目录下的全部字体（`.ttf`/`.otf`/`.ttc`，TTC 里每个面一项）。
+    pub fn add_dir(&mut self, dir: &Path, source: FontSource) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -317,57 +349,109 @@ impl FontLibrary {
             .collect();
         names.sort();
         for path in names {
-            // 一个文件读一遍：字体集合（TTC）里的每个面都从这份数据里读
-            let Ok(data) = std::fs::read(&path) else {
-                continue;
-            };
-            let origin = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for index in 0..ttc_faces(&path) {
-                let Some(facts) = read_face_facts(&data, index, &origin) else {
-                    continue;
-                };
-                let (family, weight, italic) = classify(&stem, &facts.postscript_name);
-                self.candidates.push(Candidate {
-                    path: path.clone(),
-                    index,
-                    family,
-                    weight,
-                    italic,
-                    name: facts.postscript_name,
-                    family_name: facts.family_name,
-                    builtin,
-                    fs_type: facts.fs_type,
-                    family_zh: facts.family_zh,
-                    family_others: facts.family_others,
-                    bold_face: facts.bold.unwrap_or(weight >= 600),
-                    italic_face: facts.italic.unwrap_or(italic),
-                    has_hanzi: facts.has_hanzi,
-                    has_latin: facts.has_latin,
-                });
-            }
+            self.add_file(&path, source);
         }
     }
 
-    /// 按族、字重、斜体挑最合适的**可嵌入**字体。
-    pub fn best_match(&self, family: Family, weight: i32, italic: bool) -> Option<&Candidate> {
-        self.candidates
-            .iter()
-            .filter(|c| c.embeddable())
-            .min_by_key(|c| match_key(c, family, weight, italic))
+    /// 加入内置字体目录里的字体：只认清单 `manifest.json` 里列的、大小对得上的文件。
+    pub fn add_builtin_dir(&mut self, dir: &Path) {
+        for path in builtin_font_files(dir) {
+            self.add_file(&path, FontSource::Builtin);
+        }
     }
 
-    /// 可以嵌入的字体按和 [`Self::best_match`] 一样的先后排好：族、字重、斜体、内置、常用中文字体、名字。
+    fn add_file(&mut self, path: &Path, source: FontSource) {
+        // 一个文件读一遍：字体集合（TTC）里的每个面都从这份数据里读
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let origin = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for index in 0..ttc_faces(path) {
+            let Some(facts) = read_face_facts(&data, index, &origin) else {
+                continue;
+            };
+            let (family, weight, italic) = classify(&stem, &facts.postscript_name);
+            self.candidates.push(Candidate {
+                path: path.to_owned(),
+                index,
+                family,
+                weight,
+                italic,
+                name: facts.postscript_name,
+                family_name: facts.family_name,
+                source,
+                fs_type: facts.fs_type,
+                family_zh: facts.family_zh,
+                family_others: facts.family_others,
+                bold_face: facts.bold.unwrap_or(weight >= 600),
+                italic_face: facts.italic.unwrap_or(italic),
+                has_hanzi: facts.has_hanzi,
+                has_latin: facts.has_latin,
+            });
+        }
+    }
+
+    /// 按族、字重、斜体挑最合适的**可嵌入**字体：[`Self::ranked`] 的第一个。
+    pub fn best_match(&self, family: Family, weight: i32, italic: bool) -> Option<&Candidate> {
+        self.ranked(family, weight, italic).into_iter().next()
+    }
+
+    /// 可以嵌入的字体按先后排好：[`Self::ranked_tiers`] 的两段接起来。
     pub fn ranked(&self, family: Family, weight: i32, italic: bool) -> Vec<&Candidate> {
-        let mut ranked: Vec<_> = self.candidates.iter().filter(|c| c.embeddable()).collect();
-        ranked.sort_by_cached_key(|c| match_key(c, family, weight, italic));
-        ranked
+        let (mut first, last) = self.ranked_tiers(family, weight, italic);
+        first.extend(last);
+        first
+    }
+
+    /// 可以嵌入的字体排好，分两段：先挑的一段，和这一段里的都不行才用的内置字体（方案 5.4）。每一段里按族、字重、
+    /// 斜体、`MAGPDF_FONT_DIR`、常用中文字体、名字排。
+    ///
+    /// 要中文族（黑、宋、楷、仿宋、雅黑）而系统（含 `MAGPDF_FONT_DIR`）里没有这一族时，内置的同族字体排在第一段
+    /// 最前面（没有雅黑时用内置黑体），别的内置字体在第二段。系统里有这一族、或者要的是西文族时，内置字体全在第二段，
+    /// 第一段和没有内置字体时一模一样。
+    pub fn ranked_tiers(
+        &self,
+        family: Family,
+        weight: i32,
+        italic: bool,
+    ) -> (Vec<&Candidate>, Vec<&Candidate>) {
+        let stand_in = self.builtin_stand_in(family);
+        let (mut same, mut installed, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for c in self.candidates.iter().filter(|c| c.embeddable()) {
+            if c.source != FontSource::Builtin {
+                installed.push(c);
+            } else if stand_in == Some(c.family) {
+                same.push(c);
+            } else {
+                last.push(c);
+            }
+        }
+        for tier in [&mut same, &mut installed, &mut last] {
+            tier.sort_by_cached_key(|c| match_key(c, family, weight, italic));
+        }
+        same.append(&mut installed);
+        (same, last)
+    }
+
+    /// 要 `want` 这个中文族而系统里没有时，内置字体里顶上来的那一族；系统里有这一族、要的是西文族时是 `None`。
+    /// 系统里有没有：有没有一个许可允许嵌入、有常用汉字的这一族的字体。
+    fn builtin_stand_in(&self, want: Family) -> Option<Family> {
+        let stand_in = match want {
+            Family::YaHei => Family::Hei,
+            Family::Song | Family::Hei | Family::Kai | Family::FangSong => want,
+            _ => return None,
+        };
+        let installed = self.candidates.iter().any(|c| {
+            c.source != FontSource::Builtin && c.family == want && c.embeddable() && c.has_hanzi
+        });
+        (!installed).then_some(stand_in)
     }
 
     /// 名字完全一致的字体（第 2 级的"系统里装有同名字体"）。
@@ -386,7 +470,11 @@ impl FontLibrary {
         {
             return Ok(Arc::clone(f));
         }
-        let face = Arc::new(FontFace::from_path(&cand.path, cand.index)?);
+        let mut face = FontFace::from_path(&cand.path, cand.index)?;
+        if cand.source == FontSource::Builtin {
+            face.tag_subsets();
+        }
+        let face = Arc::new(face);
         if let Ok(mut guard) = self.cache.lock() {
             if let Some(existing) = guard.entries.get(&key) {
                 return Ok(Arc::clone(existing));
@@ -406,8 +494,8 @@ impl FontLibrary {
     }
 
     /// 字体族的列表：常规、粗体、斜体、粗斜体归成一项，没有重复的族，不含 `@` 开头的竖排名和符号字体；
-    /// 有汉字的在前，各自按族名排（不分大小写，按码点；汉字名没法按拼音排，就按码点）。第一次要的时候算，
-    /// 之后直接用。
+    /// 先是有汉字的系统字体，再是内置字体，最后是别的系统字体，各自按族名排（不分大小写，按码点；汉字名没法按
+    /// 拼音排，就按码点）。第一次要的时候算，之后直接用。
     pub fn families(&self) -> &[SystemFamily] {
         self.families
             .get_or_init(|| build_families(&self.candidates))
@@ -714,8 +802,8 @@ fn build_families(candidates: &[Candidate]) -> Vec<SystemFamily> {
         };
         groups.entry(key.to_lowercase()).or_default().push(index);
     }
-    // 归并之后显示名一样的再并一次，保证没有重复的族
-    let mut merged: BTreeMap<String, SystemFamily> = BTreeMap::new();
+    // 归并之后显示名一样的再并一次，保证没有重复的族。和族一起记着是不是每个文件都是内置的
+    let mut merged: BTreeMap<String, (SystemFamily, bool)> = BTreeMap::new();
     for indices in groups.into_values() {
         let mut faces = [None; 4];
         for &index in &indices {
@@ -757,13 +845,18 @@ fn build_families(candidates: &[Candidate]) -> Vec<SystemFamily> {
             embeddable: base.embeddable(),
             cjk: indices.iter().any(|&index| candidates[index].has_hanzi),
             faces,
+            builtin: None,
         };
+        let all_builtin = indices
+            .iter()
+            .all(|&index| candidates[index].source == FontSource::Builtin);
         match merged.entry(item.family.to_lowercase()) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(item);
+                slot.insert((item, all_builtin));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let have = slot.get_mut();
+                let (have, have_all_builtin) = slot.get_mut();
+                *have_all_builtin &= all_builtin;
                 for (mine, theirs) in have.faces.iter_mut().zip(item.faces) {
                     if mine.is_none() {
                         *mine = theirs;
@@ -778,8 +871,31 @@ fn build_families(candidates: &[Candidate]) -> Vec<SystemFamily> {
             }
         }
     }
-    let mut families: Vec<SystemFamily> = merged.into_values().collect();
-    families.sort_by_cached_key(|f| (!f.cjk, f.family.to_lowercase(), f.family.clone()));
+    let file_name = |index: Option<usize>| {
+        index
+            .and_then(|index| candidates[index].path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    let mut families: Vec<SystemFamily> = merged
+        .into_values()
+        .map(|(mut family, all_builtin)| {
+            if all_builtin {
+                family.builtin =
+                    file_name(family.face_index(false, false)).map(|regular| BuiltinFiles {
+                        regular,
+                        bold: file_name(family.faces[1]),
+                    });
+            }
+            family
+        })
+        .collect();
+    // 有汉字的系统字体、内置字体、别的系统字体
+    let group = |f: &SystemFamily| match (&f.builtin, f.cjk) {
+        (Some(_), _) => 1,
+        (None, true) => 0,
+        (None, false) => 2,
+    };
+    families.sort_by_cached_key(|f| (group(f), f.family.to_lowercase(), f.family.clone()));
     families
 }
 
@@ -794,7 +910,7 @@ fn match_key(
         c.family_score(family),
         (c.weight - weight).abs(),
         u8::from(c.italic != italic),
-        u8::from(!c.builtin),
+        u8::from(c.source != FontSource::Extra),
         family_name_rank(c),
         c.name.clone(),
     )
@@ -840,12 +956,75 @@ impl FontConfig {
     }
 }
 
-fn builtin_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    dirs.push(manifest.join("..").join("..").join("assets").join("fonts"));
-    dirs.extend(FontConfig::from_env().extra_dirs);
-    dirs
+/// 内置字体的清单文件名。
+const MANIFEST_FILE: &str = "manifest.json";
+
+/// 字体清单里这里要用的部分。
+#[derive(Deserialize)]
+struct BuiltinManifest {
+    fonts: Vec<BuiltinEntry>,
+}
+
+#[derive(Deserialize)]
+struct BuiltinEntry {
+    file: String,
+    size: u64,
+}
+
+/// 内置字体的目录：程序 `exe` 旁边的 `fonts`（装好以后的样子），开发时 `target` 旁边的 `assets\fonts`；里面要有
+/// `manifest.json`。测试程序（`target\debug\deps` 里的）也这样找得到。主进程给界面取字体文件时用一样的办法
+/// （`apps/desktop/src-tauri/src/builtin_fonts.rs` 的 `fonts_dir`），改一边要改另一边。
+pub fn builtin_dir_for(exe: &Path) -> Option<PathBuf> {
+    let has_manifest = |dir: PathBuf| dir.join(MANIFEST_FILE).is_file().then_some(dir);
+    let exe_dir = exe.parent()?;
+    has_manifest(exe_dir.join("fonts")).or_else(|| {
+        exe_dir
+            .ancestors()
+            .filter(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("target"))
+            })
+            .find_map(|target| has_manifest(target.parent()?.join("assets").join("fonts")))
+    })
+}
+
+/// 本程序的内置字体目录（[`builtin_dir_for`]）。调试版认环境变量 `MAGPDF_TEST_BUILTIN_FONTS`：测试把它指到一个
+/// 没有清单的目录，模拟没有内置字体（不用挪动仓库里的字体文件）；发布版不认。
+pub fn builtin_fonts_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("MAGPDF_TEST_BUILTIN_FONTS") {
+        let dir = PathBuf::from(dir);
+        return dir.join(MANIFEST_FILE).is_file().then_some(dir);
+    }
+    builtin_dir_for(&std::env::current_exe().ok()?)
+}
+
+/// `dir` 里清单列的、大小对得上的字体文件，按名字排。清单里有、文件不在的不算（开发机没跑过脚本时一个都没有）。
+fn builtin_font_files(dir: &Path) -> Vec<PathBuf> {
+    let Some(manifest) = std::fs::read(dir.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BuiltinManifest>(&bytes).ok())
+    else {
+        tracing::warn!(dir = %dir.display(), "内置字体清单读不了");
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = manifest
+        .fonts
+        .into_iter()
+        // 只认文件名，清单写错了也出不了字体目录
+        .filter(|font| Path::new(&font.file).file_name() == Some(OsStr::new(&font.file)))
+        .filter_map(|font| {
+            let path = dir.join(&font.file);
+            let size = std::fs::metadata(&path).ok()?.len();
+            if size != font.size {
+                tracing::warn!(file = %path.display(), "内置字体文件和清单对不上，不用");
+                return None;
+            }
+            Some(path)
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 /// TTC 的面数；普通字体为 1。只看文件头，不解析整个字体。
@@ -904,6 +1083,307 @@ mod tests {
         assert_eq!(Family::from_name("TimesNewRomanPS-BoldMT"), Family::Serif);
         assert_eq!(Family::from_name("CourierNewPSMT"), Family::Mono);
         assert_eq!(Family::from_name("Weird"), Family::Unknown);
+    }
+
+    #[test]
+    fn family_from_builtin_font_names() {
+        for (name, family) in [
+            ("MagPDFHei-Regular", Family::Hei),
+            ("ABCDEF+MagPDFHei-Bold", Family::Hei),
+            ("MagPDF Hei", Family::Hei),
+            ("MagPDF 黑体", Family::Hei),
+            ("MagPDFSong-Bold", Family::Song),
+            ("MagPDF 宋体", Family::Song),
+            ("MagPDFKai-Regular", Family::Kai),
+            ("MagPDF 楷体", Family::Kai),
+            ("ZhuqueFangsong-Regular", Family::FangSong),
+            ("朱雀仿宋（预览测试版）", Family::FangSong),
+        ] {
+            assert_eq!(Family::from_name(name), family, "{name}");
+        }
+    }
+
+    /// 一个假的中文或西文字体文件，只填挑字体看的东西。
+    fn face(name: &str, family: Family, weight: i32, source: FontSource) -> Candidate {
+        let chinese = matches!(
+            family,
+            Family::Song | Family::Hei | Family::Kai | Family::FangSong | Family::YaHei
+        );
+        Candidate {
+            path: PathBuf::from(format!("{name}.ttf")),
+            family,
+            weight,
+            name: name.to_owned(),
+            family_name: name.split('-').next().unwrap_or(name).to_owned(),
+            bold_face: weight >= 600,
+            has_hanzi: chinese,
+            source,
+            ..Candidate::default()
+        }
+    }
+
+    /// 清单里的六个内置字体。
+    fn builtin_faces() -> Vec<Candidate> {
+        [
+            ("MagPDFHei-Bold", Family::Hei, 700),
+            ("MagPDFHei-Regular", Family::Hei, 400),
+            ("MagPDFKai-Regular", Family::Kai, 400),
+            ("MagPDFSong-Bold", Family::Song, 700),
+            ("MagPDFSong-Regular", Family::Song, 400),
+            ("ZhuqueFangsong-Regular", Family::FangSong, 400),
+        ]
+        .into_iter()
+        .map(|(name, family, weight)| face(name, family, weight, FontSource::Builtin))
+        .collect()
+    }
+
+    fn installed(fonts: &[(&str, Family, i32)]) -> Vec<Candidate> {
+        fonts
+            .iter()
+            .map(|&(name, family, weight)| face(name, family, weight, FontSource::System))
+            .collect()
+    }
+
+    /// 中文 Windows 上常见的几款。
+    const CHINESE_WINDOWS: &[(&str, Family, i32)] = &[
+        ("Arial", Family::Sans, 400),
+        ("Arial-Bold", Family::Sans, 700),
+        ("MicrosoftYaHei", Family::YaHei, 400),
+        ("MicrosoftYaHei-Bold", Family::YaHei, 700),
+        ("SimHei", Family::Hei, 400),
+        ("SimSun", Family::Song, 400),
+        ("KaiTi", Family::Kai, 400),
+        ("FangSong", Family::FangSong, 400),
+        ("TimesNewRomanPSMT", Family::Serif, 400),
+        ("Wide", Family::Unknown, 400),
+    ];
+
+    /// 英文 Windows：没有黑体、楷体、仿宋。
+    const ENGLISH_WINDOWS: &[(&str, Family, i32)] = &[
+        ("Arial", Family::Sans, 400),
+        ("Arial-Bold", Family::Sans, 700),
+        ("MicrosoftYaHei", Family::YaHei, 400),
+        ("MicrosoftYaHei-Bold", Family::YaHei, 700),
+        ("SimSun", Family::Song, 400),
+        ("TimesNewRomanPSMT", Family::Serif, 400),
+    ];
+
+    const ALL_FAMILIES: [Family; 9] = [
+        Family::Song,
+        Family::Hei,
+        Family::Kai,
+        Family::FangSong,
+        Family::YaHei,
+        Family::Serif,
+        Family::Sans,
+        Family::Mono,
+        Family::Unknown,
+    ];
+
+    fn ranked_names(lib: &FontLibrary, family: Family, weight: i32) -> Vec<&str> {
+        lib.ranked(family, weight, false)
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn builtin_fonts_only_follow_the_system_ones_when_the_family_is_installed() {
+        let without = library(installed(CHINESE_WINDOWS));
+        let with = library([installed(CHINESE_WINDOWS), builtin_faces()].concat());
+        for family in ALL_FAMILIES {
+            for (weight, italic) in [(400, false), (400, true), (700, false), (700, true)] {
+                let before: Vec<&str> = without
+                    .ranked(family, weight, italic)
+                    .into_iter()
+                    .map(|c| c.name.as_str())
+                    .collect();
+                let (first, last) = with.ranked_tiers(family, weight, italic);
+                let first: Vec<&str> = first.into_iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(first, before, "{family:?} {weight} {italic}");
+                assert!(last.iter().all(|c| c.source == FontSource::Builtin));
+                assert_eq!(last.len(), builtin_faces().len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_family_the_system_lacks_takes_the_builtin_one_first() {
+        let lib = library([installed(ENGLISH_WINDOWS), builtin_faces()].concat());
+        assert_eq!(
+            &ranked_names(&lib, Family::Hei, 400)[..2],
+            ["MagPDFHei-Regular", "MagPDFHei-Bold"]
+        );
+        assert_eq!(ranked_names(&lib, Family::Hei, 700)[0], "MagPDFHei-Bold");
+        assert_eq!(ranked_names(&lib, Family::Kai, 400)[0], "MagPDFKai-Regular");
+        assert_eq!(
+            ranked_names(&lib, Family::FangSong, 400)[0],
+            "ZhuqueFangsong-Regular"
+        );
+        // 系统里有宋体、雅黑：照旧
+        assert_eq!(ranked_names(&lib, Family::Song, 400)[0], "SimSun");
+        assert_eq!(ranked_names(&lib, Family::YaHei, 400)[0], "MicrosoftYaHei");
+        // 西文族：内置字体在最后面
+        let sans = ranked_names(&lib, Family::Sans, 400);
+        assert_eq!(sans[0], "Arial");
+        assert!(
+            sans[sans.len() - 6..]
+                .iter()
+                .all(|n| n.contains("MagPDF") || n.contains("Zhuque"))
+        );
+        // 内置同族之后是原来的先后
+        let without = library(installed(ENGLISH_WINDOWS));
+        assert_eq!(
+            ranked_names(&lib, Family::Kai, 400)[1..=without.candidates.len()],
+            ranked_names(&without, Family::Kai, 400)[..]
+        );
+
+        // 没有雅黑时，内置黑体算同族
+        let no_yahei = library([installed(&ENGLISH_WINDOWS[..2]), builtin_faces()].concat());
+        assert_eq!(
+            ranked_names(&no_yahei, Family::YaHei, 400)[0],
+            "MagPDFHei-Regular"
+        );
+    }
+
+    #[test]
+    fn a_family_that_cannot_be_used_counts_as_missing() {
+        let mut system = installed(&[("KaiTi", Family::Kai, 400), ("Arial", Family::Sans, 400)]);
+        system[0].fs_type = Some(2);
+        let lib = library([system.clone(), builtin_faces()].concat());
+        assert_eq!(ranked_names(&lib, Family::Kai, 400)[0], "MagPDFKai-Regular");
+        // 没有常用汉字的“楷体”（拉丁字体）也不算
+        system[0].fs_type = None;
+        system[0].has_hanzi = false;
+        let lib = library([system, builtin_faces()].concat());
+        assert_eq!(ranked_names(&lib, Family::Kai, 400)[0], "MagPDFKai-Regular");
+    }
+
+    #[test]
+    fn fonts_from_the_extra_dir_count_as_installed_and_win_ties() {
+        let mut fonts = installed(&[("SimHei", Family::Hei, 400)]);
+        fonts.push(face("OtherHei", Family::Hei, 400, FontSource::Extra));
+        let lib = library([fonts, builtin_faces()].concat());
+        assert_eq!(
+            &ranked_names(&lib, Family::Hei, 400)[..2],
+            ["OtherHei", "SimHei"]
+        );
+        let lib = library(
+            [
+                vec![face("OtherKai", Family::Kai, 400, FontSource::Extra)],
+                builtin_faces(),
+            ]
+            .concat(),
+        );
+        assert_eq!(ranked_names(&lib, Family::Kai, 400)[0], "OtherKai");
+    }
+
+    #[test]
+    fn builtin_families_are_listed_after_the_chinese_system_fonts() {
+        let mut system = installed(&[("SimSun", Family::Song, 400), ("Arial", Family::Sans, 400)]);
+        // 系统里装了朱雀仿宋：和内置的合成一项，算系统的
+        system.push(face(
+            "ZhuqueFangsong-Regular",
+            Family::FangSong,
+            400,
+            FontSource::System,
+        ));
+        let lib = library([system, builtin_faces()].concat());
+        let listed: Vec<(&str, Option<&BuiltinFiles>)> = lib
+            .families()
+            .iter()
+            .map(|f| (f.family.as_str(), f.builtin()))
+            .collect();
+        let files = |regular: &str, bold: Option<&str>| BuiltinFiles {
+            regular: regular.to_owned(),
+            bold: bold.map(str::to_owned),
+        };
+        let hei = files("MagPDFHei-Regular.ttf", Some("MagPDFHei-Bold.ttf"));
+        let kai = files("MagPDFKai-Regular.ttf", None);
+        let song = files("MagPDFSong-Regular.ttf", Some("MagPDFSong-Bold.ttf"));
+        assert_eq!(
+            listed,
+            [
+                ("SimSun", None),
+                ("ZhuqueFangsong", None),
+                ("MagPDFHei", Some(&hei)),
+                ("MagPDFKai", Some(&kai)),
+                ("MagPDFSong", Some(&song)),
+                ("Arial", None),
+            ]
+        );
+        // 内置字体按名字选得到，粗体用自己的粗体文件
+        let bold = lib.resolve("magpdfhei", true, false).expect("内置黑体");
+        assert_eq!(bold.candidate.name, "MagPDFHei-Bold");
+        assert!(
+            lib.resolve("MagPDFKai", true, false).is_err(),
+            "楷体没有粗体"
+        );
+    }
+
+    #[test]
+    fn the_builtin_dir_is_beside_the_program_or_beside_target() {
+        let temp = TempDir::new("layout");
+        let assets = temp.0.join("assets").join("fonts");
+        let installed = temp.0.join("app").join("fonts");
+        for dir in [&assets, &installed] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(MANIFEST_FILE), "{}").unwrap();
+        }
+        assert_eq!(
+            builtin_dir_for(&temp.0.join("app").join("magpdf-engine.exe")),
+            Some(installed)
+        );
+        for exe in ["target/release/e.exe", "Target/debug/deps/t-1.exe"] {
+            assert_eq!(
+                builtin_dir_for(&temp.0.join(exe)),
+                Some(assets.clone()),
+                "{exe}"
+            );
+        }
+        assert_eq!(builtin_dir_for(&temp.0.join("bin").join("e.exe")), None);
+        // 有目录没有清单不算
+        std::fs::create_dir_all(temp.0.join("bin").join("fonts")).unwrap();
+        assert_eq!(builtin_dir_for(&temp.0.join("bin").join("e.exe")), None);
+    }
+
+    #[test]
+    fn only_listed_fonts_of_the_listed_size_are_used() {
+        let temp = TempDir::new("manifest");
+        let dir = temp.0.join("fonts");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, bytes) in [("A.ttf", "abc"), ("B.otf", "ab"), ("C.ttf", "abc")] {
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        std::fs::write(temp.0.join("D.ttf"), "abc").unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            r#"{"fmt":1,"fonts":[{"file":"A.ttf","size":3,"sha256":"x"},{"file":"B.otf","size":4},
+                {"file":"missing.ttf","size":3},{"file":"../D.ttf","size":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(builtin_font_files(&dir), [dir.join("A.ttf")]);
+        std::fs::write(dir.join(MANIFEST_FILE), "{").unwrap();
+        assert!(builtin_font_files(&dir).is_empty());
+    }
+
+    /// 一个空的临时目录，用完删掉。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("magpdf-fontmatch-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -1243,18 +1723,23 @@ mod tests {
                 family.family
             );
         }
-        // 有汉字的在前，各自按名字排
-        let first_plain = families
-            .iter()
-            .position(|f| !f.cjk)
-            .unwrap_or(families.len());
-        assert!(families[first_plain..].iter().all(|f| !f.cjk));
-        for group in [&families[..first_plain], &families[first_plain..]] {
-            assert!(group.windows(2).all(|pair| {
-                (pair[0].family.to_lowercase(), &pair[0].family)
-                    <= (pair[1].family.to_lowercase(), &pair[1].family)
-            }));
-        }
+        // 有汉字的系统字体、内置字体、别的系统字体，各自按名字排
+        let group = |f: &SystemFamily| match (f.builtin(), f.cjk) {
+            (Some(_), _) => 1,
+            (None, true) => 0,
+            (None, false) => 2,
+        };
+        assert!(families.windows(2).all(|pair| {
+            (
+                group(&pair[0]),
+                pair[0].family.to_lowercase(),
+                &pair[0].family,
+            ) <= (
+                group(&pair[1]),
+                pair[1].family.to_lowercase(),
+                &pair[1].family,
+            )
+        }));
         assert!(std::ptr::eq(lib.families(), families), "第二次直接用算好的");
     }
 

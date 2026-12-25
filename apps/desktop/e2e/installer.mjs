@@ -411,7 +411,7 @@ function checkInstalledFiles(label, installDir, staged, goneNames = []) {
 function checkUninstalledFiles(installDir) {
   const left = [...listFiles(installDir).keys()].sort();
   assert.deepEqual(left, [...FOREIGN_IN_INSTALL].sort(), '卸载后安装目录里应该只剩“别人的文件”');
-  for (const name of ['models/ocr', 'models/onnxruntime']) {
+  for (const name of ['models/ocr', 'models/onnxruntime', 'fonts/licenses', 'fonts']) {
     assert.ok(!existsSync(join(installDir, ...name.split('/'))), `卸载后空目录 ${name} 还在`);
   }
   assert.ok(existsSync(join(installDir, 'models')), '有别人的文件的 models 目录不该被删');

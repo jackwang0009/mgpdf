@@ -572,9 +572,10 @@ describe('工具产生的修改交给谁', () => {
           expect(readLine).toHaveBeenCalledExactlyOnceWith(object.id);
           expect(input.value).toBe('提单号 BL NO. 0042');
           expect(input.selectionStart).toBe(input.selectionEnd);
-          // 盖住整行：宽 300 pt 加两边各 4 px
+          // 盖住整行：宽 300 pt 加两边各 4 px，再留三成字号（首尾两个字的空边）
           const scale = cssPxPerPt(controller.view.zoom);
-          expect(parseFloat(input.style.width)).toBeCloseTo(300 * scale + 8, 2);
+          const fontPx = Math.max(11, 12 * scale);
+          expect(parseFloat(input.style.width)).toBeCloseTo(300 * scale + 8 + 0.3 * fontPx, 2);
           input.value = '提单号 BL NO. 0043';
           press(input, 'Enter');
           expect(field()).toBeNull();

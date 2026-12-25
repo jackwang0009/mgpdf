@@ -11,7 +11,7 @@ export function stripSubsetPrefix(name: string): string {
 }
 
 /** 比对字体名时忽略的东西：大小写、空格、连字符、下划线。 */
-function squash(name: string): string {
+export function squashFontName(name: string): string {
   return name.toLowerCase().replace(/[\s_-]/g, '');
 }
 
@@ -80,7 +80,7 @@ function styleOf(word: string): FontStyle | null {
 
 /** 名字本身可以带的后缀：`MT`、`PS`、`PSMT`。去掉后和系统字体比。 */
 function nameVariants(name: string): readonly string[] {
-  const squashed = squash(name);
+  const squashed = squashFontName(name);
   const variants = [squashed];
   for (const suffix of ['psmt', 'mt', 'ps']) {
     if (squashed.endsWith(suffix) && squashed.length > suffix.length) {
@@ -94,7 +94,9 @@ function nameVariants(name: string): readonly string[] {
 function lookup(name: string, fonts: readonly SystemFont[]): SystemFont | undefined {
   const variants = nameVariants(name);
   for (const variant of variants) {
-    const found = fonts.find((font) => namesOf(font).some((own) => squash(own) === variant));
+    const found = fonts.find((font) =>
+      namesOf(font).some((own) => squashFontName(own) === variant),
+    );
     if (found) return found;
   }
   return undefined;

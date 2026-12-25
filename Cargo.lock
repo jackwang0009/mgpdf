@@ -2328,6 +2328,7 @@ name = "magpdf-text"
 version = "0.1.0"
 dependencies = [
  "harfrust",
+ "kurbo",
  "pdfium-sys",
  "serde",
  "serde_json",
@@ -2335,6 +2336,7 @@ dependencies = [
  "subsetter",
  "thiserror 2.0.21",
  "tracing",
+ "write-fonts",
 ]
 
 [[package]]

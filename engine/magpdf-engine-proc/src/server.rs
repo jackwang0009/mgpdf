@@ -2490,6 +2490,10 @@ fn system_fonts() -> messages::FontSystemResult {
                 cjk: family.cjk,
                 bold: family.has_bold(),
                 italic: family.has_italic(),
+                builtin: family.builtin().map(|files| messages::BuiltinFont {
+                    regular: files.regular.clone(),
+                    bold: files.bold.clone(),
+                }),
             })
             .collect(),
     }

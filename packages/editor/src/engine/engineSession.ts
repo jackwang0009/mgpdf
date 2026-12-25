@@ -138,6 +138,8 @@ import type {
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { hasBackdrop } from '../document/fieldOrder';
+import { BuiltinFontLoader, builtinFaceFor } from '../document/builtinFonts';
+import type { BuiltinFontUse, ReadBuiltinFont } from '../document/builtinFonts';
 import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import { substitutedSentence } from '../document/textStyle';
@@ -520,6 +522,11 @@ export interface EngineSessionOptions {
   readonly revealDiagnostics?: () => Promise<void>;
   /** 打开用户手册（`open_manual`，见 {@link EditorHost.openManual}）。 */
   readonly openManual?: NonNullable<EditorHost['openManual']>;
+  /**
+   * 取一个内置字体文件（`builtin_font`）：编辑框、字体列表要用真的字体显示字样。文件名是字体列表给的。不给（浏览器
+   * 里看界面）时用后备字体显示。
+   */
+  readonly builtinFont?: ReadBuiltinFont;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -718,6 +725,8 @@ export class EngineSession implements EditorHost {
   private ocrCurrent: EnginePage | null = null;
   /** 系统字体列表（`font.system`）：整个会话只问一次；问失败了就清掉，下一次再问 */
   private fontList: Promise<readonly SystemFont[]> | null = null;
+  /** 装进页面的内置字体；宿主给不了字体文件时没有 */
+  private readonly builtinFonts: BuiltinFontLoader | null;
 
   readonly recovery?: RecoveryHost;
   /** 打开有密码的文档时问密码（见 {@link EditorHost.passwords}）。没给主进程命令时没有。 */
@@ -849,6 +858,7 @@ export class EngineSession implements EditorHost {
     }
     if (revealExport) this.revealExport = revealExport;
     if (options.openManual) this.openManual = options.openManual;
+    this.builtinFonts = options.builtinFont ? new BuiltinFontLoader(options.builtinFont) : null;
     const { exportOriginal, revealOriginal } = options;
     if (exportOriginal) {
       this.exportOriginal = (documentId, objectId) =>
@@ -3188,6 +3198,7 @@ export class EngineSession implements EditorHost {
         else this.setStyle(document, objectIds, { blendMode }, feedback);
       },
       listFonts: () => this.systemFonts(),
+      useBuiltinFont: (name, bold) => this.useBuiltinFont(name, bold),
       documentFonts: (pages) => this.documentFonts(id, pages),
       checkFidelity: (pages) => this.checkFidelity(id, pages),
       objectMarks: (pages) => this.objectMarks(id, pages),
@@ -3827,6 +3838,19 @@ export class EngineSession implements EditorHost {
       if (this.fontList === request) this.fontList = null;
     });
     return request;
+  }
+
+  /**
+   * 让 `name` 指的内置字体能在页面上显示（见 {@link DocumentEditor.useBuiltinFont}）：按字体列表认出是哪个内置
+   * 字体、哪个文件，装进页面。不是内置字体、读不到字体列表、装不上时是 null。
+   */
+  private async useBuiltinFont(name: string, bold: boolean): Promise<BuiltinFontUse | null> {
+    const loader = this.builtinFonts;
+    if (!loader || name.trim() === '') return null;
+    const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
+    const face = builtinFaceFor(name, bold, fonts);
+    if (!face || !(await loader.load(face))) return null;
+    return { family: face.family, weight: face.weight };
   }
 
   /**

@@ -417,6 +417,41 @@ export const FAKE_FONTS: readonly SystemFont[] = [
   },
 ];
 
+/** 随程序带的一族假字体：有汉字、能嵌入、没有斜体；给了粗体文件名的有粗体。 */
+function fakeBuiltin(family: string, alias: string, regular: string, bold?: string): SystemFont {
+  return {
+    family,
+    aliases: [alias],
+    embeddable: true,
+    cjk: true,
+    bold: bold !== undefined,
+    italic: false,
+    builtin: bold === undefined ? { regular } : { regular, bold },
+  };
+}
+
+/** 随程序带的字体，族名、文件名和 `assets/fonts/manifest.json` 一样。 */
+export const FAKE_BUILTIN_FONTS: readonly SystemFont[] = [
+  fakeBuiltin('MagPDF 宋体', 'MagPDF Song', 'MagPDFSong-Regular.otf', 'MagPDFSong-Bold.otf'),
+  fakeBuiltin('MagPDF 楷体', 'MagPDF Kai', 'MagPDFKai-Regular.ttf'),
+  fakeBuiltin('MagPDF 黑体', 'MagPDF Hei', 'MagPDFHei-Regular.otf', 'MagPDFHei-Bold.otf'),
+  fakeBuiltin(
+    '朱雀仿宋（预览测试版）',
+    'Zhuque Fangsong (technical preview)',
+    'ZhuqueFangsong-Regular.ttf',
+  ),
+];
+
+/**
+ * 带内置字体的 `font.system`，和真引擎一样排：有汉字的系统字体、内置字体、别的系统字体。平常用 {@link FAKE_FONTS}，
+ * 要测内置字体时把 {@link FakeEngine.fonts} 换成它。
+ */
+export const FAKE_FONTS_WITH_BUILTIN: readonly SystemFont[] = [
+  ...FAKE_FONTS.filter((font) => font.cjk),
+  ...FAKE_BUILTIN_FONTS,
+  ...FAKE_FONTS.filter((font) => !font.cjk),
+];
+
 /** 假引擎里字体缺字时换上去的字体的族名（`ComponentInfo.substituted.font`）。 */
 export const FAKE_SUBSTITUTE_FAMILY = '黑体';
 
@@ -775,6 +810,8 @@ export class FakeEngine {
   eventFirst = true;
   /** 测试里设了它，`font.system` 就报这个错（读不到系统字体）；设回 null 恢复正常 */
   fontSystemError: RpcError | null = null;
+  /** `font.system` 返回的字体；要内置字体时换成 {@link FAKE_FONTS_WITH_BUILTIN} */
+  fonts: readonly SystemFont[] = FAKE_FONTS;
   private readonly documents = new Map<number, FakeDocument>();
   private nextDocId = 1;
   private groupIds = 0;
@@ -3269,7 +3306,7 @@ export class FakeEngine {
 
   private systemFonts(): FontSystemResult {
     if (this.fontSystemError) throw this.fontSystemError;
-    return { fonts: FAKE_FONTS.map((font) => ({ ...font, aliases: [...font.aliases] })) };
+    return { fonts: this.fonts.map((font) => ({ ...font, aliases: [...font.aliases] })) };
   }
 
   /**

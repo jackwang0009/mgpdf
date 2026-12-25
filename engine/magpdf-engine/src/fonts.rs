@@ -38,7 +38,8 @@ use pdfium_sys::{Document, ObjectKind, Page, PageObject};
 
 use crate::edit::Change;
 
-/// 系统里的字体族：有常用汉字的在前，各自按族名排，没有重复的族，不含 `@` 打头的竖排字体和符号字体。
+/// 可以选的字体族（`font.system`）：有常用汉字的系统字体、随程序带的内置字体、别的系统字体，各自按族名排，没有
+/// 重复的族，不含 `@` 打头的竖排字体和符号字体。
 pub fn system_families() -> &'static [SystemFamily] {
     FontLibrary::shared().families()
 }

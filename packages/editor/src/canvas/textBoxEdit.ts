@@ -186,6 +186,14 @@ export class TextBoxField {
     );
   }
 
+  /**
+   * 页面上新装了字体（内置字体的文件到了）：按后备字体量过的基线作废，下次重新量。之后要再摆一遍编辑框。
+   * 只清量过的数，不动框里的字、光标和正在选字的输入法。
+   */
+  fontsChanged(): void {
+    this.baselines.clear();
+  }
+
   /** 第一行的基线离框里文字区顶（边框之内）多少 CSS px。 */
   get baselineOffset(): number {
     const { fontPx, linePx, family, bold, italic } = this.format;

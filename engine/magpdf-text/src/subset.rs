@@ -27,8 +27,10 @@ pub struct Subset {
     pub advance: BTreeMap<u16, u16>,
     /// 子集使用的原字号（`unitsPerEm`）。
     pub units_per_em: u16,
-    /// 子集字体是否为 CFF 轮廓（PDF 里作 CIDFontType0）。
+    /// 子集字体是否为 CFF 轮廓（装进 PDF 之前改成 TrueType 轮廓，见 [`crate::glyf`]）。
     pub cff: bool,
+    /// 装进 PDF 时字体名前面加子集标记（内置字体，方案 5.4）。
+    pub tag_name: bool,
 }
 
 impl Subset {
@@ -87,6 +89,7 @@ pub fn subset_face(
         advance,
         units_per_em: face.units_per_em(),
         cff: face.is_cff(),
+        tag_name: face.tags_subsets(),
     })
 }
 

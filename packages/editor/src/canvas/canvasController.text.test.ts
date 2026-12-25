@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // 文字工具：点一下新建文字、多行原位编辑“文本”组件、切工具时交掉写着的字。
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BuiltinFontUse } from '../document/builtinFonts';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type {
   DocumentEditor,
@@ -48,6 +49,7 @@ function recordingEditor(
   texts: Readonly<Record<string, TextInfo>> = {},
   lines?: Readonly<Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>>,
   check?: DocumentEditor['checkText'],
+  useFont?: DocumentEditor['useBuiltinFont'],
 ) {
   const places: { page: number; kind: string; at: Point; values: unknown }[] = [];
   /** 每次置入收到的“失败了说一声”的回调（和 `places` 一一对应） */
@@ -75,6 +77,7 @@ function recordingEditor(
         }
       : {}),
     ...(check ? { checkText: check } : {}),
+    ...(useFont ? { useBuiltinFont: useFont } : {}),
     setText: (id, text, options) => {
       setTexts.push([id, text]);
       setTextOptions.push(options);
@@ -117,6 +120,7 @@ function mountText(
     texts?: Record<string, TextInfo>;
     lines?: Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>;
     check?: DocumentEditor['checkText'];
+    useFont?: DocumentEditor['useBuiltinFont'];
   } = {},
 ) {
   vi.stubGlobal('requestAnimationFrame', () => 1);
@@ -139,7 +143,7 @@ function mountText(
   const container = document.createElement('div');
   container.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
   document.body.append(container);
-  const recorder = recordingEditor(options.texts, options.lines, options.check);
+  const recorder = recordingEditor(options.texts, options.lines, options.check, options.useFont);
   const controller = new CanvasController({
     store,
     documentId: 'doc',
@@ -890,6 +894,10 @@ describe('文字工具：普通文字的单行编辑', () => {
       await vi.waitFor(() => expect(input()).not.toBeNull());
       expect(field()).toBeNull();
       expect(input()!.value).toBe('BL NO. 0042');
+      // 框比墨迹的外框宽出三成字号以上：字从笔尖起排，不留的话最后一个字右边被切掉一点
+      const scale = cssPxPerPt(controller.view.zoom);
+      const fontPx = Math.max(11, 12 * scale);
+      expect(parseFloat(input()!.style.width)).toBeCloseTo(120 * scale + 8 + 0.3 * fontPx, 2);
       write(input()!, 'BL NO. 0043');
       press(input()!, 'Enter');
       expect(input()).toBeNull();
@@ -1005,7 +1013,10 @@ describe('文字工具：点已有的文字，整行改', () => {
       // 盖住整行：左边缘在整行的左边，宽度够整行
       const scale = cssPxPerPt(controller.view.zoom);
       expect(parseFloat(box.style.left) + 4).toBeCloseTo(client(100, 305).clientX, 2);
-      expect(parseFloat(box.style.width)).toBeCloseTo(166 * scale + 8, 2);
+      expect(parseFloat(box.style.width)).toBeCloseTo(
+        166 * scale + 8 + 0.3 * Math.max(11, 12 * scale),
+        2,
+      );
       expect(document.activeElement).toBe(box);
 
       write(box, 'BL NO. 0042 提单号码');
@@ -1598,5 +1609,190 @@ describe('切工具、换文档、关文档时写着的字', () => {
     expect(container.querySelector('textarea')).not.toBeNull();
     controller.dispose();
     expect(container.querySelector('textarea')).toBeNull();
+  });
+});
+
+describe('文字工具：内置字体的字样到了以后重新摆框', () => {
+  /** `useBuiltinFont` 的假实现：记下问了什么，测试里手动让字体“到”。 */
+  function pendingFonts() {
+    const asked: [string, boolean][] = [];
+    const waiting: ((use: BuiltinFontUse | null) => void)[] = [];
+    return {
+      asked,
+      use: (name: string, bold: boolean) => {
+        asked.push([name, bold]);
+        return new Promise<BuiltinFontUse | null>((resolve) => waiting.push(resolve));
+      },
+      /** 问过的都回话，等回话处理完 */
+      arrive: async (use: BuiltinFontUse | null) => {
+        for (const resolve of waiting.splice(0)) resolve(use);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      },
+    };
+  }
+
+  /** 编辑框的量具照 `metrics` 量：装上字体前后给不同的基线和字宽。行高照量具上设的。 */
+  function measureProbe(metrics: { baseline: number; width: number }) {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.parentElement?.classList.contains('mg-canvas-text-probe')) {
+        return new DOMRect(0, metrics.baseline, 0, 0);
+      }
+      if (this.classList.contains('mg-canvas-text-probe')) {
+        const lines = (this.textContent ?? '').split('\n').length;
+        return new DOMRect(0, 0, metrics.width, lines * parseFloat(this.style.lineHeight));
+      }
+      return new DOMRect(0, 0, 0, 0);
+    } as unknown as () => DOMRect);
+  }
+
+  const KAI: BuiltinFontUse = { family: 'MagPDF 楷体', weight: 'normal' };
+
+  it('改组件：按量出来的新基线、新字宽重新摆框；字、光标、焦点不动', async () => {
+    const fonts = pendingFonts();
+    const styled = mockComponentObject(
+      'c3',
+      'text',
+      { ...MULTILINE, extra: { font: 'MagPDF 楷体' } },
+      { x: 100, y: 200 },
+    );
+    const { controller, tap, field } = mountText({ objects: [styled], useFont: fonts.use });
+    const metrics = { baseline: 20, width: 400 };
+    measureProbe(metrics);
+    try {
+      tap(110, 210);
+      const box = field()!;
+      expect(fonts.asked).toEqual([['MagPDF 楷体', false]]);
+      write(box, 'BL NO. 0042\n第三行');
+      box.setSelectionRange(2, 7);
+      const top = parseFloat(box.style.top);
+      const width = parseFloat(box.style.width);
+
+      metrics.baseline = 10;
+      metrics.width = 500;
+      await fonts.arrive(KAI);
+      expect(field()).toBe(box);
+      expect(parseFloat(box.style.top)).toBeCloseTo(top + 10, 6);
+      expect(parseFloat(box.style.width)).toBeCloseTo(width + 100, 6);
+      expect(box.value).toBe('BL NO. 0042\n第三行');
+      expect([box.selectionStart, box.selectionEnd]).toEqual([2, 7]);
+      expect(document.activeElement).toBe(box);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('新建文字：建出来的第一行基线对上装上字体以后量出来的基线', async () => {
+    const fonts = pendingFonts();
+    const { controller, store, tap, field, places } = mountText({ useFont: fonts.use });
+    const metrics = { baseline: 12, width: 50 };
+    measureProbe(metrics);
+    try {
+      store.getState().setTextStyle({ font: 'MagPDF 黑体', bold: true });
+      tap(100, 100);
+      expect(fonts.asked).toEqual([['MagPDF 黑体', true]]);
+      const box = field()!;
+      write(box, 'Hello');
+      metrics.baseline = 8;
+      await fonts.arrive({ family: 'MagPDF 黑体', weight: 'bold' });
+      const scale = cssPxPerPt(controller.view.zoom);
+      const baseline = parseFloat(box.style.top) + TEXT_BOX_BORDER + 8;
+      ctrlEnter(box);
+      const pageY =
+        (baseline - 20) / scale + controller.view.y - controller.pageLayout.pageRect(0).y;
+      expect(places[0]!.at.y + 0.72 * 12).toBeCloseTo(pageY, 6);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('输入法正在选字时字体到了：框还是那一个，选字不中断', async () => {
+    const fonts = pendingFonts();
+    const { controller, store, tap, field } = mountText({ useFont: fonts.use });
+    try {
+      store.getState().setTextStyle({ font: 'MagPDF 楷体' });
+      tap(100, 100);
+      const box = field()!;
+      write(box, 'kai');
+      box.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      await fonts.arrive(KAI);
+      expect(field()).toBe(box);
+      expect(box.value).toBe('kai');
+      // 选字还没结束：Ctrl+Enter、Esc 仍然是输入法的
+      ctrlEnter(box);
+      press(box, 'Escape');
+      expect(field()).toBe(box);
+      box.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      ctrlEnter(box);
+      expect(field()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('开着框改样式：换字体、换粗细时去要，改别的不要；自动不要', () => {
+    const fonts = pendingFonts();
+    const { controller, store, tap } = mountText({ useFont: fonts.use });
+    try {
+      tap(100, 100);
+      expect(fonts.asked).toEqual([]);
+      store.getState().setTextStyle({ font: 'MagPDF 宋体' });
+      store.getState().setTextStyle({ color: '#cc0000', italic: true });
+      store.getState().setTextSize(30);
+      store.getState().setTextStyle({ bold: true });
+      store.getState().setTextStyle({ font: '' });
+      expect(fonts.asked).toEqual([
+        ['MagPDF 宋体', false],
+        ['MagPDF 宋体', true],
+      ]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('字体到之前框已经收掉：什么也不做', async () => {
+    const fonts = pendingFonts();
+    const { controller, store, tap, field, container } = mountText({ useFont: fonts.use });
+    try {
+      store.getState().setTextStyle({ font: 'MagPDF 楷体' });
+      tap(100, 100);
+      press(field()!, 'Escape');
+      await fonts.arrive(KAI);
+      expect(container.querySelector('.mg-canvas-text-edit')).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('原有文字用的是内置字体：单行框换上它（按 PDF 里的名字问），字和光标不动，提示那一层跟着', async () => {
+    const fonts = pendingFonts();
+    const { controller, tap, input, container } = mountText({
+      objects: [plainText()],
+      texts: {
+        t1: { content: 'BL NO. 0042', font: 'MagPDFKai-Regular', size: 12, editable: true },
+      },
+      useFont: fonts.use,
+      check: () => Promise.resolve(null),
+    });
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      const box = input()!;
+      const before = [box.value, box.selectionStart, box.selectionEnd];
+      expect(fonts.asked).toEqual([['MagPDFKai-Regular', false]]);
+      expect(box.style.fontFamily).toBe(cssFamily('"MagPDFKai-Regular", sans-serif'));
+      await fonts.arrive({ family: 'MagPDF 楷体', weight: 'bold' });
+      expect(input()).toBe(box);
+      expect(box.style.fontFamily).toBe(cssFamily('"MagPDF 楷体", sans-serif'));
+      expect(box.style.fontWeight).toBe('bold');
+      expect([box.value, box.selectionStart, box.selectionEnd]).toEqual(before);
+      expect(document.activeElement).toBe(box);
+      const mirror = container.querySelector<HTMLElement>('.mg-canvas-text-mirror')!;
+      expect(mirror.style.fontFamily).toBe(box.style.fontFamily);
+      expect(mirror.style.fontWeight).toBe('bold');
+    } finally {
+      controller.dispose();
+    }
   });
 });

@@ -1418,6 +1418,9 @@ export const zhCN = {
     notEmbeddable: '这款字体的许可不允许嵌入，不能用',
     /** 当前的字体不在系统字体里（PDF 里原有的字体名、卸载了的字体） */
     notInstalled: '这款字体不在系统字体里',
+    /** 随程序带的字体那一行右边的小字；搜这两个字也列出它们 */
+    builtin: '内置',
+    builtinTitle: '随 MagPDF 安装的字体',
   },
   /** 字符面板（方案 8.5） */
   character: {

@@ -48,8 +48,16 @@ export class TextCheckHint {
   /** 输入框挪了、大小变了（滚动、缩放）：镜像层和提示行跟着。`area` 是画布的大小。 */
   place(area: { readonly width: number; readonly height: number }): void {
     this.area = { width: area.width, height: area.height };
-    const { left, top, width, height, fontSize, fontFamily } = this.input.style;
-    Object.assign(this.mirror.style, { left, top, width, height, fontSize, fontFamily });
+    const { left, top, width, height, fontSize, fontFamily, fontWeight } = this.input.style;
+    Object.assign(this.mirror.style, {
+      left,
+      top,
+      width,
+      height,
+      fontSize,
+      fontFamily,
+      fontWeight,
+    });
     this.mirror.style.lineHeight = Math.max(0, parseFloat(height) - 2) + 'px';
     this.placeNote();
     this.follow();

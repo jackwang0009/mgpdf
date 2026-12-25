@@ -2239,9 +2239,24 @@ pub struct SystemFont {
     pub bold: bool,
     /// 有斜体的字体文件。
     pub italic: bool,
+    /// 随程序带的字体（这一族没有一个文件来自系统）：界面用文件名向主进程要字体文件来显示字样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<BuiltinFont>,
 }
 
-/// `font.system` 的返回值：按族名排好序（有汉字的在前，各自按名字排），没有重复的族。
+/// 一款随程序带的字体用哪几个文件（程序旁边 `fonts\` 里的，只有文件名，不带目录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BuiltinFont {
+    /// 常规体的文件名。
+    pub regular: String,
+    /// 粗体的文件名；没有真的粗体时没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<String>,
+}
+
+/// `font.system` 的返回值：有汉字的系统字体在前，随程序带的字体在中间，其余系统字体在后，各自按族名排，没有重复的族。
 /// 不带参数。字体列表在引擎进程里只扫一次。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

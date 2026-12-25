@@ -1424,11 +1424,15 @@ export class CanvasController {
       // 选项栏、字符面板、段落面板里改了新建文字的样式：编辑框里的字跟着变
       const style = newTextStyle(state);
       if (!sameTextStyle(this.textEdit.style, style)) {
+        const before = this.textEdit.style;
         this.textEdit.style = style;
         // 上一次交给引擎被拒绝的标红：换了样式，原因可能已经不在了，下一次提交再看
         this.textEdit.field.element.removeAttribute('aria-invalid');
         this.textEdit.field.element.removeAttribute('title');
         this.positionTextEdit();
+        if (style.font !== before.font || style.bold !== before.bold) {
+          this.loadBoxFont(this.textEdit);
+        }
       }
     }
     if (!doc) return;
@@ -2751,7 +2755,10 @@ export class CanvasController {
     input.setAttribute('aria-label', t.canvas.editText);
     input.spellcheck = false;
     input.value = original;
-    if (info.font) input.style.fontFamily = JSON.stringify(info.font) + ', sans-serif';
+    if (info.font) {
+      input.style.fontFamily = JSON.stringify(info.font) + ', sans-serif';
+      this.loadLineFont(edit, input, info.font);
+    }
     edit.field = { input, fontSize: info.size };
 
     const submit = (leaving: boolean) => {
@@ -2812,6 +2819,19 @@ export class CanvasController {
     }
   }
 
+  /**
+   * 原有文字用的是内置字体（系统里没装，浏览器按名字找不到）：装进页面以后单行框换上它，PDF 里是粗体的用粗体
+   * 文件。只改框的样式，框里的字、光标和正在选字的输入法都不动。
+   */
+  private loadLineFont(edit: LineTextEdit, input: HTMLInputElement, name: string): void {
+    void this.editor?.useBuiltinFont?.(name, false).then((font) => {
+      if (!font || this.textEdit !== edit) return;
+      input.style.fontFamily = JSON.stringify(font.family) + ', sans-serif';
+      input.style.fontWeight = font.weight;
+      this.positionTextEdit();
+    });
+  }
+
   /** 引擎说的这一行能不能整行改：行里的对象都在页面上、没有锁定、没有隐藏（见 {@link lineIsEditable}）。 */
   private lineEditable(line: TextLineInfo): boolean {
     const doc = this.document;
@@ -2840,7 +2860,9 @@ export class CanvasController {
     const font = Math.max(11, fontSize * cssPxPerPt(this.view.zoom));
     const height = Math.max(rect.height, font * 1.2) + 4;
     const left = rect.x + this.rulerOffset - 4;
-    const width = Math.min(Math.max(64, rect.width + 8), this.containerSize.width - left);
+    // 外框贴着墨迹，框里的字从笔尖起排：首尾两个字的空边和行尾的光标另留三成字号，不然最后一个字被切掉一点
+    const room = 8 + font * 0.3;
+    const width = Math.min(Math.max(64, rect.width + room), this.containerSize.width - left);
     input.style.left = left + 'px';
     input.style.top = rect.y + this.rulerOffset + (rect.height - height) / 2 + 'px';
     input.style.width = Math.max(0, width) + 'px';
@@ -3004,6 +3026,21 @@ export class CanvasController {
     });
     this.layoutBox(edit);
     field.focus();
+    this.loadBoxFont(edit);
+  }
+
+  /**
+   * 框里选的是内置字体：文件还没到时先用后备字体显示，装进页面以后按真的字体重新量基线、定框的大小和位置。只改
+   * 样式和位置，框里的字、光标和正在选字的输入法都不动。
+   */
+  private loadBoxFont(edit: BoxTextEdit): void {
+    const { font, bold } = edit.style;
+    if (font === '') return;
+    void this.editor?.useBuiltinFont?.(font, bold).then((used) => {
+      if (!used || this.textEdit !== edit) return;
+      edit.field.fontsChanged();
+      this.layoutBox(edit);
+    });
   }
 
   /** 编辑框里是页面上原有的字：文档不许复制时，在框里复制、剪切也拦下。`listen` 给编辑框挂监听。 */

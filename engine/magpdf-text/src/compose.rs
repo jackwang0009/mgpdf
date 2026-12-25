@@ -1000,4 +1000,165 @@ mod tests {
         // 只嵌了用到的几个字：整份中文字体有几 MB
         assert!(bytes.len() < 200_000, "文件 {} 字节", bytes.len());
     }
+
+    /// 页面上读得出的字。
+    fn page_text(page: &Page<'_>) -> String {
+        let chars = page.text().unwrap();
+        (0..chars.char_count())
+            .filter_map(|i| chars.unicode(i).and_then(char::from_u32))
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+
+    fn render(page: &Page<'_>) -> Vec<u8> {
+        page.render(pdfium_sys::RenderOptions {
+            scale: 4.0,
+            ..pdfium_sys::RenderOptions::default()
+        })
+        .unwrap()
+        .to_rgba()
+    }
+
+    /// 同一段字不经改轮廓、改名直接画出来的样子：CFF 的交给 PDFium 自己的装法（画得对，只是读不出字），
+    /// TrueType 的和系统字体一样装。
+    fn drawn_by_pdfium(library: &pdfium_sys::Library, face: &FontFace, line: &str) -> Vec<u8> {
+        let mut glyphs = BTreeSet::from([0_u16]);
+        let mut codepoints = BTreeMap::new();
+        for c in line.chars() {
+            let gid = face.glyph_for_char(c).unwrap();
+            glyphs.insert(gid);
+            codepoints.insert(gid, c);
+        }
+        let subset = subset_face(face, &glyphs, &codepoints).unwrap();
+        let codes: Vec<u32> = line
+            .chars()
+            .map(|c| subset.charcode(face.glyph_for_char(c).unwrap()).unwrap())
+            .collect();
+        let doc = Document::create(library).unwrap();
+        let page = doc.add_blank_page(0, 320.0, 40.0).unwrap();
+        let font = if subset.cff {
+            LoadedFont::load_composite(&doc, &subset.data, true).unwrap()
+        } else {
+            let map = crate::subset::cid_to_gid_map(subset.new_gid.values().copied());
+            let cmap = crate::subset::to_unicode_cmap(&BTreeMap::new());
+            LoadedFont::load_cid_type2(&doc, &subset.data, &cmap, &map).unwrap()
+        };
+        let object =
+            PageObject::new_text(&page, &font, 14.0, Matrix::translation(8.0, 14.0)).unwrap();
+        assert!(object.set_charcodes(&codes));
+        page.insert_object_at(object, 0).unwrap();
+        page.generate_content().unwrap();
+        render(&page)
+    }
+
+    /// 换上内置字体时，报的是内置字体的族名：系统里只当装了 Arial。
+    #[test]
+    fn substitutes_from_builtin_fonts_are_reported_by_family_name() {
+        let (Some(dir), Some(windows)) = (
+            crate::testutil::builtin_fonts_dir(),
+            crate::fontmatch::system_fonts_dir(),
+        ) else {
+            return;
+        };
+        let mut lib = FontLibrary::from_candidates(Vec::new());
+        lib.add_dir(&windows, crate::fontmatch::FontSource::System);
+        lib.candidates.retain(|c| c.family_name == "Arial");
+        lib.add_builtin_dir(&dir);
+        let Ok(arial) = lib.resolve("Arial", true, false) else {
+            return;
+        };
+        let lines = ["ACME 上海".to_owned()];
+        let plan = plan_runs(&lib, &arial, true, false, &lines).unwrap();
+        assert_eq!(runs_of(&plan, 0), [(0, "ACME "), (1, "上海")]);
+        assert_eq!(plan.fonts[1].family, "MagPDF 黑体");
+        assert_eq!(plan.fonts[1].face.postscript_name(), "MagPDFHei-Bold");
+        assert_eq!(plan.first_substitute, Some(1));
+    }
+
+    /// 每一款随程序带的字体写进 PDF：复制出来是原文，字体名带子集标记，只嵌用到的几个字，画出来和字体本身一样；
+    /// 再打开改字走“系统里有同名字体”那一级。
+    #[test]
+    fn builtin_fonts_are_embedded_readable_and_editable_again() {
+        if crate::testutil::builtin_fonts_dir().is_none() {
+            return;
+        }
+        let lib = FontLibrary::shared();
+        let line = "提单号 BL-0042 收货人：上海浦东";
+        let _guard = pdfium_lock();
+        let pdfium = pdfium_sys::Library::init().expect("PDFium");
+        for (family, bold, name) in [
+            ("MagPDF 黑体", false, "MagPDFHei-Regular"),
+            ("MagPDF 黑体", true, "MagPDFHei-Bold"),
+            ("MagPDF 宋体", false, "MagPDFSong-Regular"),
+            ("MagPDF 宋体", true, "MagPDFSong-Bold"),
+            ("MagPDF 楷体", false, "MagPDFKai-Regular"),
+            ("朱雀仿宋（预览测试版）", false, "ZhuqueFangsong-Regular"),
+        ] {
+            let resolved = lib.resolve(family, bold, false).expect(family);
+            assert_eq!(resolved.candidate.name, name);
+            let plan = plan_runs(lib, &resolved, bold, false, &[line.to_owned()]).unwrap();
+            assert!(
+                plan.substituted.is_empty(),
+                "{name} 缺字 {:?}",
+                plan.substituted
+            );
+            let doc = Document::create(&pdfium).unwrap();
+            let page = doc.add_blank_page(0, 320.0, 40.0).unwrap();
+            let composed = compose_runs(&doc, &plan).unwrap();
+            let run = &composed.lines[0][0];
+            let font = composed.fonts[run.font].as_ref().unwrap();
+            let object =
+                PageObject::new_text(&page, font, 14.0, Matrix::translation(8.0, 14.0)).unwrap();
+            assert!(object.set_charcodes(&run.charcodes));
+            page.insert_object_at(object, 0).unwrap();
+            page.generate_content().unwrap();
+            assert_eq!(page_text(&page), line, "{name}");
+            let font_name = page.object(0).unwrap().font().unwrap().base_name();
+            let (tagged, rest) = crate::fontmatch::split_subset_tag(&font_name);
+            assert!(tagged && rest == name, "{font_name}");
+
+            // 画出来和字体本身的样子差不多一点不差（轮廓换成二次曲线后，边缘的灰度可能差一点）
+            let face = lib.face(resolved.candidate).unwrap();
+            let reference = drawn_by_pdfium(&pdfium, &face, line);
+            let drawn = render(&page);
+            let (reference, _) = reference.as_chunks::<4>();
+            let (drawn, _) = drawn.as_chunks::<4>();
+            let inked = reference.iter().filter(|p| p[0] < 128).count();
+            let differs = reference
+                .iter()
+                .zip(drawn)
+                .filter(|(a, b)| a[0].abs_diff(b[0]) > 64)
+                .count();
+            assert!(inked > 1000, "{name}：{inked}");
+            assert!(differs * 100 < inked, "{name}：{differs}/{inked}");
+
+            let bytes = doc
+                .save_to_vec(pdfium_sys::SaveFlags::NO_INCREMENTAL)
+                .unwrap();
+            assert!(bytes.len() < 60_000, "{name}：{} 字节", bytes.len());
+            eprintln!(
+                "{name}：PDF {} 字节，和直接画出来差 {differs}/{inked} 个像素",
+                bytes.len()
+            );
+
+            // 存了再打开，改成有新字的一行：嵌的子集里没有新字，用系统（这里是内置）的同名字体补
+            let reopened = Document::load_shared(&pdfium, Arc::new(bytes), None).unwrap();
+            assert_eq!(page_text(&reopened.page(0).unwrap()), line, "{name}");
+            let changed = "提单号 XY-7 发货人：宁波北仑";
+            let outcome =
+                crate::edit::edit_line(&reopened, &crate::edit::EditRequest::line(0, 0, changed))
+                    .unwrap();
+            assert_eq!(
+                outcome.tier,
+                crate::edit::EditTier::Tier2,
+                "{name}：{outcome:?}"
+            );
+            assert!(!outcome.font_replaced, "{name}");
+            let page = reopened.page(0).unwrap();
+            assert_eq!(page_text(&page), changed, "{name}");
+            let font_name = page.object(0).unwrap().font().unwrap().base_name();
+            assert!(font_name.ends_with(&format!("+{name}")), "{font_name}");
+        }
+    }
 }

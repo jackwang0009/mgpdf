@@ -8096,6 +8096,21 @@ async fn system_fonts_are_listed_once_per_family_over_the_pipe() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
+        // 内置字体多一项 builtin：常规体、粗体（有的话）的文件名
+        if let Some(builtin) = font.get("builtin") {
+            keys.retain(|key| *key != "builtin");
+            let files = builtin.as_object().expect("builtin 是对象");
+            assert!(
+                files.keys().all(|key| key == "regular" || key == "bold"),
+                "{font}"
+            );
+            for file in files.values() {
+                let file = file.as_str().expect("文件名");
+                assert!(!file.contains(['/', '\\']), "{font}");
+            }
+            assert!(files.contains_key("regular"), "{font}");
+            assert_eq!(files.contains_key("bold"), font["bold"] == true, "{font}");
+        }
         assert_eq!(
             keys,
             ["aliases", "bold", "cjk", "embeddable", "family", "italic"],
@@ -8116,25 +8131,42 @@ async fn system_fonts_are_listed_once_per_family_over_the_pipe() {
         }
     }
 
-    // 有汉字的在前，各自按名字（小写、再按原样的码点序）排
-    let cjk: Vec<bool> = fonts
+    // 有汉字的系统字体、内置字体、别的系统字体，各自按名字（小写、再按原样的码点序）排
+    let order: Vec<(u8, String, String)> = fonts
         .iter()
-        .map(|f| f["cjk"].as_bool().expect("cjk"))
+        .map(|f| {
+            let group = if f.get("builtin").is_some() {
+                1
+            } else if f["cjk"] == true {
+                0
+            } else {
+                2
+            };
+            let family = f["family"].as_str().expect("family");
+            (group, family.to_lowercase(), family.to_owned())
+        })
         .collect();
-    let split = cjk.iter().position(|c| !c).unwrap_or(cjk.len());
-    assert!(cjk[split..].iter().all(|c| !c), "有汉字的族都排在前面");
-    for part in [&fonts[..split], &fonts[split..]] {
-        let names: Vec<String> = part
-            .iter()
-            .map(|f| f["family"].as_str().expect("family").to_owned())
-            .collect();
-        let mut sorted = names.clone();
-        sorted.sort_by(|a, b| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        assert_eq!(names, sorted, "各自按名字排");
+    assert!(order.is_sorted(), "{order:?}");
+
+    // 内置字体：引擎列的和本进程里扫出来的一样（没有字体文件时一个都没有），黑体带着常规、粗体两个文件名
+    let listed: Vec<&str> = fonts
+        .iter()
+        .filter(|f| f.get("builtin").is_some())
+        .map(|f| f["family"].as_str().expect("family"))
+        .collect();
+    let scanned: Vec<&str> = magpdf_engine::fonts::system_families()
+        .iter()
+        .filter(|f| f.builtin().is_some())
+        .map(|f| f.family.as_str())
+        .collect();
+    assert_eq!(listed, scanned);
+    if let Some(hei) = font_named(fonts, "MagPDF 黑体")
+        && hei.get("builtin").is_some()
+    {
+        assert_eq!(
+            hei["builtin"],
+            json!({ "regular": "MagPDFHei-Regular.otf", "bold": "MagPDFHei-Bold.otf" })
+        );
     }
 
     // 这台机器上有的话，几个常见的族要合对：中文名做族名、英文名放别名，粗体斜体合进同一项

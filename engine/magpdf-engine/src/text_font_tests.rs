@@ -532,18 +532,23 @@ fn system_fonts_are_listed_once_per_family_and_sorted() {
             "{family:?}"
         );
     }
-    // 有汉字的在前，各自按名字排
-    let first_plain = families
-        .iter()
-        .position(|f| !f.cjk)
-        .unwrap_or(families.len());
-    assert!(families[first_plain..].iter().all(|f| !f.cjk));
-    for group in [&families[..first_plain], &families[first_plain..]] {
-        assert!(group.windows(2).all(|pair| {
-            (pair[0].family.to_lowercase(), &pair[0].family)
-                <= (pair[1].family.to_lowercase(), &pair[1].family)
-        }));
-    }
+    // 有汉字的系统字体、内置字体、别的系统字体，各自按名字排
+    let group = |f: &crate::fonts::SystemFamily| match (f.builtin(), f.cjk) {
+        (Some(_), _) => 1,
+        (None, true) => 0,
+        (None, false) => 2,
+    };
+    assert!(families.windows(2).all(|pair| {
+        (
+            group(&pair[0]),
+            pair[0].family.to_lowercase(),
+            &pair[0].family,
+        ) <= (
+            group(&pair[1]),
+            pair[1].family.to_lowercase(),
+            &pair[1].family,
+        )
+    }));
     // 符号字体不列
     for symbol in ["Wingdings", "Webdings", "Symbol", "Marlett"] {
         assert!(
@@ -589,9 +594,10 @@ fn system_fonts_are_listed_once_per_family_and_sorted() {
         None => skip("这台机器上没有微软雅黑：不查它的项"),
     }
     eprintln!(
-        "字体族一共 {} 个，其中有汉字的 {}",
+        "字体族一共 {} 个，其中有汉字的 {}、内置的 {}",
         families.len(),
-        first_plain
+        families.iter().filter(|f| f.cjk).count(),
+        families.iter().filter(|f| f.builtin().is_some()).count()
     );
 }
 
@@ -1249,6 +1255,56 @@ fn chosen_font_params_and_the_substitution_survive_save_and_reopen() {
         // 撤销也带着它走
         reopened.undo().unwrap();
         assert!(summary(&mut reopened, after.id).substituted.is_none());
+    });
+}
+
+/// 仓库里有没有随程序带的字体文件（没跑过 `scripts/build-fonts.ps1`、CI 上没有）。
+fn builtin_fonts_present() -> bool {
+    magpdf_text::fontmatch::builtin_fonts_dir()
+        .is_some_and(|dir| dir.join("MagPDFHei-Bold.otf").is_file())
+}
+
+/// 选了内置字体的文本组件：嵌内置字体的子集（名字带子集标记），存盘再打开复制出原文、参数还在、能改内容；页面字体
+/// 清单里算子集。
+#[test]
+fn a_builtin_font_can_be_chosen_for_a_text_component() {
+    if !builtin_fonts_present() {
+        skip("没有内置字体文件");
+        return;
+    }
+    with_page(320.0, 160.0, |lib, session| {
+        let spec = styled(
+            font_spec("提单号 BL-0042", 14.0, "MagPDF 黑体"),
+            true,
+            false,
+        );
+        let (id, _) = session.place_component(0, &spec, (20.0, 140.0)).unwrap();
+        assert!(summary(session, id).substituted.is_none());
+        let fonts = runs(session, id);
+        assert_eq!(fonts.len(), 1, "{fonts:?}");
+        assert!(fonts[0].font.ends_with("+MagPDFHei-Bold"), "{fonts:?}");
+        assert_eq!(fonts[0].embedded, Some(true));
+        assert_eq!(page_text(&session.page(0).unwrap()), "提单号BL-0042");
+
+        let (mut reopened, _) = reopen(lib, session);
+        let after = reopened.objects(0).unwrap().remove(0);
+        let read = after.component.expect("组件参数");
+        assert_eq!(read.extra_text("font").as_deref(), Some("MagPDF 黑体"));
+        reopened
+            .update_component(
+                after.id,
+                &ComponentSpec {
+                    content: "仓库 3 号".to_owned(),
+                    ..read
+                },
+            )
+            .unwrap();
+        let page = reopened.page(0).unwrap();
+        assert_eq!(page_text(&page), "仓库3号");
+        let listed = crate::fonts::scan_page(&page, &Default::default());
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].name, "MagPDFHei-Bold");
+        assert!(listed[0].embedded && listed[0].subset, "{listed:?}");
     });
 }
 

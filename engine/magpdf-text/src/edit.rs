@@ -11,6 +11,7 @@
 //! 「某一级不适用」用 [`TierSkipped`] 记下原因，继续下一级；三级都不行才返回
 //! [`crate::EditError::NoTier`]。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +22,7 @@ use crate::error::{EditError, Result};
 use crate::fontfile::{FontFace, coverage};
 use crate::fontmap::{self, EncodingKind, FontMap};
 use crate::fontmatch::{FLAG_ITALIC, Family, FontLibrary};
+use crate::glyf;
 use crate::glyph::{Glyph, PageText};
 use crate::layout::{LayoutParams, analyze};
 use crate::shaping;
@@ -665,7 +667,8 @@ fn family_for_text(family: Family, text: &str) -> Family {
 
 /// 同 [`covering_match`]，要粗体、斜体时先挑有这种样式的字体文件（按字体文件自己的粗体、斜体标记，不是按名字
 /// 猜的字重）：粗斜体 → 粗体 → 斜体 → 常规，覆盖这些字的字体里一个有样式的都没有就用常规体，不报错。
-/// 不要粗体、斜体时和 [`covering_match`] 字重 400 的结果一样。
+/// 不要粗体、斜体时和 [`covering_match`] 字重 400 的结果一样。在 [`FontLibrary::ranked_tiers`] 的两段里先后找：
+/// 只在别的都写不出时用的内置字体，不会因为它有真的粗体就排到前面来。
 pub(crate) fn covering_match_styled<'a>(
     lib: &'a FontLibrary,
     family: Family,
@@ -674,7 +677,7 @@ pub(crate) fn covering_match_styled<'a>(
     text: &str,
 ) -> Option<&'a crate::fontmatch::Candidate> {
     let cjk = text.chars().any(is_cjk);
-    let ranked = lib.ranked(
+    let (first, last) = lib.ranked_tiers(
         family_for_text(family, text),
         if bold { 700 } else { 400 },
         italic,
@@ -685,18 +688,20 @@ pub(crate) fn covering_match_styled<'a>(
             wanted.push(style);
         }
     }
-    for (want_bold, want_italic) in wanted {
-        let styled = ranked
-            .iter()
-            .copied()
-            .filter(|c| c.bold_face == want_bold && c.italic_face == want_italic)
-            .filter(|c| !cjk || c.has_hanzi)
-            .find(|c| face_covers(lib, c, text));
-        if styled.is_some() {
-            return styled;
+    [first, last].iter().find_map(|tier| {
+        for &(want_bold, want_italic) in &wanted {
+            let styled = tier
+                .iter()
+                .copied()
+                .filter(|c| c.bold_face == want_bold && c.italic_face == want_italic)
+                .filter(|c| !cjk || c.has_hanzi)
+                .find(|c| face_covers(lib, c, text));
+            if styled.is_some() {
+                return styled;
+            }
         }
-    }
-    ranked.into_iter().find(|c| face_covers(lib, c, text))
+        tier.iter().copied().find(|c| face_covers(lib, c, text))
+    })
 }
 
 /// 中日韩的字（统一汉字、扩展 A、兼容汉字、假名、谚文、全角标点）。
@@ -857,17 +862,36 @@ pub(crate) fn load_subset_font<'doc>(
     let cmap = subset::to_unicode_cmap(&tu);
     let map = subset::cid_to_gid_map(subset.new_gid.values().copied());
 
-    if !subset.cff {
+    // CFF 轮廓改成 TrueType 再装（原因见 `crate::glyf`）；改不动的照原样交给 PDFium（字能画对，复制不出来）
+    let mut data = Cow::Borrowed(subset.data.as_slice());
+    let mut cff = subset.cff;
+    if cff {
+        match glyf::cff_to_truetype(&data) {
+            Ok(converted) => {
+                data = Cow::Owned(converted);
+                cff = false;
+            }
+            Err(error) => tracing::warn!(%error, "CFF 子集改不成 TrueType 轮廓"),
+        }
+    }
+    if subset.tag_name {
+        match glyf::with_subset_tag(&data) {
+            Ok(tagged) => data = Cow::Owned(tagged),
+            Err(error) => tracing::warn!(%error, "子集字体名加不上子集标记"),
+        }
+    }
+
+    if !cff {
         // TrueType：显式 ToUnicode + CIDToGIDMap，避免 LoadFont 只靠 cmap cmap 导致提取成控制字符。
-        match LoadedFont::load_cid_type2(doc, &subset.data, &cmap, &map) {
+        match LoadedFont::load_cid_type2(doc, &data, &cmap, &map) {
             Ok(font) => return Ok(font),
             Err(e1) => {
-                return LoadedFont::load_composite(doc, &subset.data, false)
+                return LoadedFont::load_composite(doc, &data, false)
                     .map_err(|e2| format!("cid_type2: {e1}; composite: {e2}"));
             }
         }
     }
-    LoadedFont::load_composite(doc, &subset.data, true).map_err(|e| e.to_string())
+    LoadedFont::load_composite(doc, &data, true).map_err(|e| e.to_string())
 }
 
 /// 去掉空白、连字符后的小写名字，用来对「同名字体」做宽松匹配。
@@ -976,6 +1000,8 @@ pub(crate) fn same_name_font<'a>(
 mod tests {
     use super::*;
     use crate::fontmap::{build_table, tier1_charcodes};
+    use crate::fontmatch::{FontSource, system_fonts_dir};
+    use crate::testutil::builtin_fonts_dir;
 
     #[test]
     fn request_line_helper() {
@@ -1150,6 +1176,163 @@ mod tests {
                 covering_match_styled(lib, Family::Sans, true, true, "ACME").expect("粗斜体");
             assert!(both.bold_face && both.italic_face, "{}", both.name);
         }
+    }
+
+    /// 这台机器的系统字体，和同一套系统字体加上内置字体。
+    fn system_with_and_without_builtin() -> Option<(FontLibrary, FontLibrary)> {
+        let dir = builtin_fonts_dir()?;
+        let mut system = FontLibrary::from_candidates(Vec::new());
+        system.add_dir(&system_fonts_dir()?, FontSource::System);
+        let mut both = FontLibrary::from_candidates(system.candidates.clone());
+        both.add_builtin_dir(&dir);
+        assert!(both.candidates.len() > system.candidates.len());
+        Some((system, both))
+    }
+
+    /// 同一套系统字体，加不加内置字体：系统里有这一族（和西文族）时挑出来的一模一样；系统里没有这一族时
+    /// （这台机器没有黑体时的黑体，等等）用内置的同族字体，它没有要的粗体时用系统里有粗体的字体。
+    #[test]
+    fn builtin_fonts_change_nothing_the_system_fonts_can_do() {
+        let Some((system, both)) = system_with_and_without_builtin() else {
+            return;
+        };
+        let families = [
+            Family::Song,
+            Family::Hei,
+            Family::Kai,
+            Family::FangSong,
+            Family::YaHei,
+            Family::Serif,
+            Family::Sans,
+            Family::Mono,
+            Family::Unknown,
+        ];
+        let texts = [
+            "提单号合同金额",
+            "收货人：上海浦东（盖章）",
+            "中远海运 COSCO SHIPPING",
+            "ABC-123 Ltd. (No.5)",
+            "¥1,234.56 元 ℃±×“”…",
+        ];
+        let key = |c: &crate::fontmatch::Candidate| (c.path.clone(), c.index);
+        let mut picked_builtin = BTreeSet::new();
+        for family in families {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                for text in texts {
+                    let wanted = family_for_text(family, text);
+                    let installed = system
+                        .candidates
+                        .iter()
+                        .any(|c| c.family == wanted && c.embeddable() && c.has_hanzi);
+                    let chinese = matches!(
+                        wanted,
+                        Family::Song | Family::Hei | Family::Kai | Family::FangSong | Family::YaHei
+                    );
+                    let what = format!("{family:?} {bold} {italic} {text}");
+                    for (before, after) in [
+                        (
+                            covering_match_styled(&system, family, bold, italic, text),
+                            covering_match_styled(&both, family, bold, italic, text),
+                        ),
+                        (
+                            covering_match(
+                                &system,
+                                family,
+                                if bold { 700 } else { 400 },
+                                italic,
+                                text,
+                            ),
+                            covering_match(
+                                &both,
+                                family,
+                                if bold { 700 } else { 400 },
+                                italic,
+                                text,
+                            ),
+                        ),
+                    ] {
+                        if !chinese || installed {
+                            if let Some(before) = before {
+                                assert_eq!(after.map(key), Some(key(before)), "{what}");
+                            }
+                            continue;
+                        }
+                        let after = after.expect("内置字体写得出这些字");
+                        let stand_in = if wanted == Family::YaHei {
+                            Family::Hei
+                        } else {
+                            wanted
+                        };
+                        let builtin_bold = both.candidates.iter().any(|c| {
+                            c.source == FontSource::Builtin && c.family == stand_in && c.bold_face
+                        });
+                        if after.source == FontSource::Builtin {
+                            assert_eq!(after.family, stand_in, "{what} → {}", after.name);
+                            // 内置字体有粗体时（黑体、宋体），要粗体就用它的粗体
+                            assert!(
+                                !(bold && builtin_bold) || after.bold_face,
+                                "{what} → {}",
+                                after.name
+                            );
+                            picked_builtin.insert(after.name.clone());
+                        } else {
+                            // 让给系统字体，只因为它有要的样式而内置的同族字体没有：斜体（内置字体都没有），
+                            // 或者内置字体缺的粗体（楷体、仿宋）。
+                            assert!(
+                                (italic && after.italic_face)
+                                    || (bold && after.bold_face && !builtin_bold),
+                                "{what} → {}",
+                                after.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 没装哪一族，就用到了哪个内置字体（黑体的粗体是内置黑体的粗体）
+        for (family, names) in [
+            (Family::Hei, &["MagPDFHei-Regular", "MagPDFHei-Bold"][..]),
+            (Family::Kai, &["MagPDFKai-Regular"]),
+            (Family::FangSong, &["ZhuqueFangsong-Regular"]),
+            (Family::Song, &["MagPDFSong-Regular", "MagPDFSong-Bold"]),
+        ] {
+            let installed = system
+                .candidates
+                .iter()
+                .any(|c| c.family == family && c.embeddable() && c.has_hanzi);
+            for &name in names {
+                assert_eq!(picked_builtin.contains(name), !installed, "{name}");
+            }
+        }
+    }
+
+    /// 内置字体只在系统字体都写不出时出现：系统里只当装了 Arial。
+    #[test]
+    fn builtin_fonts_write_what_no_system_font_can() {
+        let Some(dir) = builtin_fonts_dir() else {
+            return;
+        };
+        let Some(windows) = system_fonts_dir() else {
+            return;
+        };
+        let mut lib = FontLibrary::from_candidates(Vec::new());
+        lib.add_dir(&windows, FontSource::System);
+        lib.candidates.retain(|c| c.family_name == "Arial");
+        if lib.candidates.is_empty() {
+            return;
+        }
+        lib.add_builtin_dir(&dir);
+        for family in [Family::Sans, Family::Unknown] {
+            let latin = covering_match(&lib, family, 400, false, "ACME 2026").expect("Arial");
+            assert_eq!(latin.family_name, "Arial");
+            let chinese = covering_match(&lib, family, 400, false, "提单号").expect("内置黑体");
+            assert_eq!(chinese.name, "MagPDFHei-Regular");
+            let bold =
+                covering_match_styled(&lib, family, true, false, "提单号").expect("内置黑体粗体");
+            assert_eq!(bold.name, "MagPDFHei-Bold");
+        }
+        let song = covering_match(&lib, Family::Serif, 400, false, "提单号").expect("内置宋体");
+        assert_eq!(song.name, "MagPDFSong-Regular");
     }
 
     #[test]

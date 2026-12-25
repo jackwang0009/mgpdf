@@ -199,6 +199,9 @@ export function createEngineHost(): EngineSession | null {
     revealDiagnostics: () => invoke('reveal_diagnostics'),
     // 用户手册装在程序旁边，主进程自己找，界面不传路径
     openManual: () => invoke('open_manual'),
+    // 随程序带的字体文件（编辑框、字体列表显示字样用）：文件名是引擎的字体列表给的，主进程只认字体清单里的，
+    // 返回原始字节
+    builtinFont: (file) => invoke<ArrayBuffer>('builtin_font', { file }),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关
     exitRequests: (listener) => {
       const unlisten = listen('close-requested', () => {
